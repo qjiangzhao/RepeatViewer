@@ -5772,6 +5772,7 @@ class MainWindow(
             initial=self._map_options,
             files=files,
             project_genome=self._genome_path_resolved(),
+            project=self._project,
             parent=self,
         )
 
@@ -6599,10 +6600,15 @@ class MainWindow(
         visualize_menu.addAction("&Dotplot", self._open_flexidot_dialog)
         visualize_menu.addSeparator()
         self._populate_te_visualization_menu(visualize_menu)
-        tools_menu.addAction(
-            "&Mapping",
+        # Mapping submenu mirrors Search: tool first, then Define Genome
+        # (Manage Database) to pick the reference genome / database.
+        map_menu = tools_menu.addMenu("&Mapping")
+        map_menu.addAction(
+            "&Minimap2 / HISAT2",
             lambda: self._open_map_dialog(require_selection=False),
         )
+        map_menu.addSeparator()
+        map_menu.addAction("Define &Genome…", self._open_manage_references)
         tools_menu.addAction("&Samtools", self._open_samtools_dialog)
         tools_menu.addAction(
             "T&ree",

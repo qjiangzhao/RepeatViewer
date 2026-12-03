@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QSizePolicy,
@@ -260,10 +262,13 @@ class MapReferenceDialog(QDialog):
         initial: MapOptions | None = None,
         files: list[Path] | None = None,
         project_genome: Path | None = None,
+        project=None,
         title: str = "Mapping",
         parent=None,
     ) -> None:
         super().__init__(parent)
+        self._project = project
+        self._blast_manager_dialog = None
         self.setWindowTitle(title)
         self.setMinimumWidth(self._DIALOG_WIDTH)
         opts = initial or MapOptions()
@@ -284,6 +289,15 @@ class MapReferenceDialog(QDialog):
                 initial_ref = str(Path(initial_ref).expanduser().resolve())
             except OSError:
                 initial_ref = str(Path(initial_ref).expanduser())
+        # Genome databases (Manage Database) are per-run choices: the dialog
+        # always reopens on the Reference genome, like BLAST / TE-Aid.
+        if (
+            initial_ref
+            and self._project_genome is not None
+            and initial_ref != str(self._project_genome)
+            and initial_ref in self._database_reference_paths()
+        ):
+            initial_ref = str(self._project_genome)
 
         # --- shared controls -------------------------------------------------
         self._reference = PathBrowseRow(
@@ -292,7 +306,13 @@ class MapReferenceDialog(QDialog):
             placeholder="Reference FASTA: click it in Files, or Browse",
             browse_title="Choose the reference FASTA",
             file_filter="FASTA (*.fa *.fasta *.fna *.fas *.fa.gz *.fasta.gz);;All files (*)",
+            extra_button_label="Database",
+            extra_button_tooltip=(
+                "Use the Reference genome or a nucleotide BLAST / genome "
+                "database from Manage Database as the reference"
+            ),
         )
+        self._reference.extra_clicked.connect(self._show_database_menu)
         # Expand with the dialog (same fill as Define-inputs / FastGA reference).
         self._reference.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
@@ -1399,6 +1419,127 @@ class MapReferenceDialog(QDialog):
             return False
         self._reference.set_path(resolved)
         return True
+
+    # --- reference from Manage Database -------------------------------------
+    def _nucleotide_databases(self) -> list:
+        """Nucleotide BLAST / genome databases registered in Manage Database."""
+        if self._project is None:
+            return []
+        from repeatviewer.project import BLAST_MOLECULE_NUCL
+
+        try:
+            from repeatviewer.database_settings import (
+                reload_blast_databases_into_project,
+            )
+
+            reload_blast_databases_into_project(self._project)
+        except Exception:  # noqa: BLE001 - registry reload is best effort
+            pass
+        return [
+            db
+            for db in (getattr(self._project, "blast_databases", ()) or ())
+            if getattr(db, "molecule_type", None) == BLAST_MOLECULE_NUCL
+        ]
+
+    def _database_reference_paths(self) -> set[str]:
+        paths: set[str] = set()
+        for db in self._nucleotide_databases():
+            try:
+                paths.add(str(Path(db.source_fasta).expanduser().resolve()))
+            except (OSError, TypeError, ValueError):
+                continue
+        for managed in getattr(self._project, "managed_genomes", ()) or ():
+            try:
+                paths.add(str(Path(managed.path).expanduser().resolve()))
+            except (OSError, TypeError, ValueError):
+                continue
+        return paths
+
+    def _show_database_menu(self) -> None:
+        """Database ▸ menu: Reference genome, nucleotide databases, Manage."""
+        from repeatviewer.views.tool_dialogs import reference_genome_combo_label
+
+        menu = QMenu(self)
+        current = str(self._reference.path() or "")
+        genome = self._project_genome
+        label = reference_genome_combo_label(self._project, genome)
+        act = menu.addAction(f"Reference genome: {label}" if genome else label)
+        act.setEnabled(genome is not None)
+        if genome is not None:
+            act.setCheckable(True)
+            act.setChecked(current == str(genome))
+            act.triggered.connect(
+                lambda _c=False, p=genome: self._set_reference_from_database(p)
+            )
+        databases = self._nucleotide_databases()
+        if databases:
+            menu.addSeparator()
+        for db in databases:
+            try:
+                path = Path(db.source_fasta).expanduser().resolve()
+            except (OSError, TypeError, ValueError):
+                continue
+            available = path.is_file()
+            text = db.name if available else f"{db.name} (unavailable — FASTA missing)"
+            act = menu.addAction(text)
+            act.setEnabled(available)
+            act.setToolTip(str(path))
+            act.setCheckable(True)
+            act.setChecked(current == str(path))
+            act.triggered.connect(
+                lambda _c=False, p=path: self._set_reference_from_database(p)
+            )
+        menu.addSeparator()
+        manage = menu.addAction("Manage Database…")
+        manage.triggered.connect(self._manage_databases)
+        button = getattr(self._reference, "_extra_btn", None)
+        if button is not None:
+            menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+        else:
+            menu.exec(self.cursor().pos())
+
+    def _set_reference_from_database(self, path: Path) -> None:
+        self._reference.set_path(Path(path))
+        self._set_panel_target(_PANEL_TARGET_REFERENCE)
+
+    def _manage_databases(self) -> None:
+        if self._project is None:
+            QMessageBox.information(
+                self, "Mapping", "No project is available to manage databases."
+            )
+            return
+        from repeatviewer.views.blast_database_dialog import BlastDatabaseManagerDialog
+
+        dialog = self._blast_manager_dialog
+        if dialog is None or not dialog.isVisible():
+            dialog = BlastDatabaseManagerDialog(self._project, parent=self)
+            self._blast_manager_dialog = dialog
+            dialog.finished.connect(self._on_manager_finished)
+        dialog.set_pick_mode(
+            True,
+            callback=self._on_database_picked,
+            role_filter="blast",
+            compatible="blast_nucl",
+        )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_database_picked(self, payload) -> None:
+        from repeatviewer.views.manage_references_dialog import (
+            fasta_path_from_database_pick,
+        )
+
+        path = fasta_path_from_database_pick(payload)
+        if path is None or not Path(path).is_file():
+            QMessageBox.information(
+                self, "Mapping", "Select a nucleotide BLAST / genome FASTA database."
+            )
+            return
+        self._set_reference_from_database(Path(path))
+
+    def _on_manager_finished(self, _result: int = 0) -> None:
+        self._blast_manager_dialog = None
 
     def options(self) -> MapOptions:
         ref = self._reference.path()
