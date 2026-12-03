@@ -133,14 +133,16 @@ SORT_INDEX_SAM_INFO = (
     "Unavailable when Minimap2 Format is <b>PAF</b> (HISAT2 always writes SAM)."
 )
 DELETE_SAM_INFO = (
-    "After sort and index finish, delete the original SAM to save disk space. "
-    "The sorted BAM and index are kept. Only applies when "
+    "After sort and index finish, delete the original SAM (on by default): the "
+    "sorted BAM holds the same alignments and the <code>.rvmap</code> points to it. "
+    "Only applies when "
     "<b>Sort and index SAM outputs</b> is on."
 )
 GENERATE_RVMAP_INFO = (
     "Write a <code>.rvmap</code> contig-view document beside the alignment "
-    "(consensus, coverage, placements, lift-over). Turn off for huge runs when "
-    "you only need the SAM/PAF (and optional consensus / placed FASTA)."
+    "(consensus, coverage, placements, variants, unused sequences, lift-over). "
+    "Turn off for huge runs when you only need the SAM/PAF: the run then leaves "
+    "only the alignment file."
 )
 CIGAR_INFO = (
     "PAF only: add a CIGAR string with <code>-c</code> (base-level alignment). "
