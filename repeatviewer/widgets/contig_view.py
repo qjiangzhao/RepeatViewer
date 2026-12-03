@@ -3799,6 +3799,7 @@ class ContigViewPanel(QWidget):
             add("Reference", ref, "The reference the sequences were mapped to")
         menu.addSeparator()
         menu.addAction("Copy consensus", self._copy_consensus)
+        menu.addAction("Save consensus as FASTA…", self._save_consensus)
         folder = details if details.is_dir() else self._path
         menu.addAction("Reveal in Finder" if platform.system() == "Darwin"
                        else "Show in File Manager",
@@ -3873,11 +3874,43 @@ class ContigViewPanel(QWidget):
         self._mapped_cache = (self._path, seqs)
         return seqs
 
+    def _input_sequences(self, names: set[str]) -> dict[str, str]:
+        """Whole sequences from the run's input files (as given, not turned), for runs
+        without a _mapped.fa. Read once per name; missing files give nothing."""
+        cache = getattr(self, "_input_cache", None)
+        if cache is None or cache[0] != self._path:
+            cache = (self._path, {})
+            self._input_cache = cache
+        found = cache[1]
+        wanted = {n for n in names if n not in found}
+        if wanted:
+            for raw in self._data.get("queries") or []:
+                path = Path(str(raw))
+                if not path.is_file():
+                    continue
+                try:
+                    for name, seq in mr.iter_sequences(path):
+                        if name in wanted:
+                            found[name] = seq
+                            wanted.discard(name)
+                            if not wanted:
+                                break
+                except (OSError, ValueError):
+                    continue
+                if not wanted:
+                    break
+            for name in wanted:
+                found[name] = ""
+        return found
+
     def _read_fasta(self, indices: list[int]) -> str:
-        """FASTA of the sequences: from _mapped.fa when the run wrote it, else the aligned
-        part from the view (without insertions, which the title says)."""
+        """FASTA of the sequences: whole sequences turned to the reference strand (from
+        _mapped.fa, else the run's input files), else the aligned part from the view
+        (without insertions, which the title says)."""
         m = self.canvas.model
         whole = self._mapped_sequences()
+        originals = ({} if whole else
+                     self._input_sequences({m.reads[i].name for i in indices}))
         out = []
         for i in indices:
             r = m.reads[i]
@@ -3886,6 +3919,9 @@ class ContigViewPanel(QWidget):
             rid = r.name + ("_reversed" if r.strand == "-" else "")
             rid = rid if pl == 1 else f"{rid}_p{pl}"
             seq = whole.get(rid)
+            if not seq and originals.get(r.name):
+                seq = originals[r.name]
+                seq = mr.revcomp(seq) if r.strand == "-" else seq
             title = f"{rid} mapped to {m.ref_id}:{r.start + 1}-{r.end} ({r.strand})"
             if not seq:
                 seq = str(r.data.get("row", "")).replace("-", "")
@@ -3956,14 +3992,45 @@ class ContigViewPanel(QWidget):
         self.canvas.show_hidden_reads()
         self._apply_filters()
 
-    def _copy_consensus(self) -> None:
-        """The consensus as shown: at the threshold picked in the Consensus section."""
+    def _consensus_record(self) -> tuple[str, str] | None:
+        """(name, sequence) of the consensus as shown, at the picked threshold."""
         m = self.canvas.model
         if m is None:
-            return
+            return None
         seq = self.canvas.consensus_seq() or m.consensus
         if not seq:
-            return
+            return None
         t = self._threshold_value
         tag = "" if t is None else ("_majority" if t == 0 else f"_{round(t * 100)}pct")
-        QApplication.clipboard().setText(f">{m.ref_id}_consensus{tag}\n{seq}\n")
+        return f"{m.ref_id}_consensus{tag}", seq
+
+    def _copy_consensus(self) -> None:
+        """The consensus as shown: at the threshold picked in the Consensus section."""
+        rec = self._consensus_record()
+        if rec is not None:
+            QApplication.clipboard().setText(f">{rec[0]}\n{rec[1]}\n")
+
+    def _save_consensus(self) -> None:
+        """The consensus as shown into <result>_consensus.fa next to the result
+        (the run itself no longer writes that file), opened in Preview."""
+        from repeatviewer.widgets.file_conflict import confirm_existing_file_path
+
+        rec = self._consensus_record()
+        if rec is None or self._path is None:
+            return
+        proposed = self._path.with_name(f"{self._path.stem}_consensus.fa")
+        target = confirm_existing_file_path(self, proposed, title="Save consensus",
+                                            required_suffix=".fa")
+        if target is None:
+            return
+        name, seq = rec
+        text = f">{name}\n" + "\n".join(seq[k:k + 80] for k in range(0, len(seq), 80)) + "\n"
+        try:
+            target.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.warning(self, "Save consensus", f"Could not write {target.name}: {exc}")
+            return
+        self.fileWritten.emit(target)
+        self.openRequested.emit(target)

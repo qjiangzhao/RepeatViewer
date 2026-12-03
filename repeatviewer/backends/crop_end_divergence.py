@@ -8,6 +8,8 @@ from Bio.Align import MultipleSeqAlignment
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
+from repeatviewer.backends import msa_fast
+
 
 class CropEnd:
     """
@@ -157,6 +159,25 @@ class CropEnd:
 
 
 def crop_end_div(input_file, output_file, threshold, window_size):
+    """Crop row ends by divergence (fast NumPy version of :class:`CropEnd`)."""
+    if not os.path.isfile(input_file):
+        raise FileNotFoundError(f"The file '{input_file}' does not exist.")
+    aln = msa_fast.read_fasta_alignment(input_file)
+    if (
+        aln is None
+        or aln.has_duplicate_ids
+        or aln.matrix.shape[1] == 0
+        or not isinstance(window_size, int) or isinstance(window_size, bool)
+        or window_size <= 0
+    ):
+        return _crop_end_div_legacy(input_file, output_file, threshold, window_size)
+    crop_end_thr = threshold * window_size
+    start, end = msa_fast.crop_div_positions(aln.matrix, crop_end_thr, int(window_size))
+    titles = msa_fast.fasta_title_lines(aln.ids, [''] * len(aln.ids))
+    msa_fast.write_fasta_alignment(output_file, titles, aln.matrix, crop=(start, end))
+
+
+def _crop_end_div_legacy(input_file, output_file, threshold, window_size):
     if os.path.isfile(input_file):
         crop_end_thr = threshold * window_size
         crop_end_div_object = CropEnd(

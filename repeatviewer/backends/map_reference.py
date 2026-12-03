@@ -1395,8 +1395,37 @@ def alignment_run_stem(path: Path) -> str:
 def find_rvmap_for_alignment(path: Path) -> Path | None:
     """Contig document ``{stem}.rvmap`` beside an alignment (SAM / BAM / PAF)."""
     path = Path(path)
-    cand = path.parent / f"{alignment_run_stem(path)}{RVMAP_SUFFIX}"
-    return cand if cand.is_file() else None
+    stem = alignment_run_stem(path)
+    stems = [stem]
+    if stem.lower().endswith(".sorted"):        # Sort and index: ``x.sorted.bam``
+        stems.append(stem[: -len(".sorted")])
+    for s in stems:
+        cand = path.parent / f"{s}{RVMAP_SUFFIX}"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def retarget_rvmap_alignment(rvmap: Path, old: Path, new: Path) -> None:
+    """Point a ``.rvmap`` at ``new`` after its aligner file ``old`` was replaced
+    (SAM sorted to BAM and deleted), so "Aligner output" still opens."""
+    rvmap = Path(rvmap)
+    if rvmap.suffix.lower() != RVMAP_SUFFIX or not rvmap.is_file():
+        return
+    try:
+        data = json.loads(rvmap.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    changed = False
+    if data.get("alignment") == Path(old).name:
+        data["alignment"] = Path(new).name
+        changed = True
+    details = data.get("details") or {}
+    if details.get("raw") == Path(old).name:
+        details["raw"] = Path(new).name
+        changed = True
+    if changed:
+        rvmap.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
 
 
 def find_run_json(path: Path) -> Path | None:
@@ -2517,10 +2546,14 @@ def _write_outputs(run: MapRun, layout: OutputLayout, info: InputInfo, created: 
         None,
     )
     details: dict[str, str] = {}
+    # A run leaves only the alignment (and the .rvmap). The .rvmap already holds
+    # the consensus, placements, unused names, and variants; separate FASTA / TSV
+    # copies are no longer written (Contig view: Save consensus / Extract sequences).
+    sidecars = False
 
     # Consensus, with the reference annotations moved to consensus coordinates.
     detailed = [c for c in run.contigs if c.detailed and c.consensus]
-    if o.save_consensus and detailed:
+    if sidecars and o.save_consensus and detailed:
         path = layout.path("_consensus.fa", kept=True)
         _write_fasta(path, [(f"{c.ref_id}_consensus", c.consensus) for c in detailed])
         feats = {f"{c.ref_id}_consensus": _consensus_features(c) for c in detailed}
@@ -2537,10 +2570,12 @@ def _write_outputs(run: MapRun, layout: OutputLayout, info: InputInfo, created: 
         by_name.setdefault(rec.name, []).append(rec)
     feats_of = {c.ref_id: c.features for c in run.contigs}
     mapped_path = (
-        layout.path("_mapped.fa", kept=True) if o.save_mapped and run.records else None
+        layout.path("_mapped.fa", kept=True)
+        if sidecars and o.save_mapped and run.records else None
     )
     unused_path = (
-        layout.path("_unused.fa", kept=True) if o.save_unused and run.unused else None
+        layout.path("_unused.fa", kept=True)
+        if sidecars and o.save_unused and run.unused else None
     )
     if mapped_path or unused_path:
         say("Writing the placed and unused sequences…")
@@ -2585,7 +2620,7 @@ def _write_outputs(run: MapRun, layout: OutputLayout, info: InputInfo, created: 
             created.append(unused_path)
             details["unused"] = unused_path.name
 
-    if o.save_variants and any(c.variants for c in run.contigs):
+    if sidecars and o.save_variants and any(c.variants for c in run.contigs):
         path = layout.path("_variants.tsv", kept=True)
         with path.open("w", encoding="utf-8", newline="\n") as out:
             out.write("sequence\tposition\tref\talt\tcount\tdepth\tfrequency\tcontext\tfeatures\n")

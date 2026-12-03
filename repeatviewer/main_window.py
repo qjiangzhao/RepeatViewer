@@ -1283,10 +1283,11 @@ class MapReferenceWorker(QObject):
                 rvmap, files, report = run_mapping(
                     self._seq_files, self._options, progress=_progress, cancel=self._cancel
                 )
-                files = self._postprocess_sam_outputs(files, _progress)
+                files = self._postprocess_sam_outputs(files, _progress, rvmap)
             self.progress.emit(5, "Mapping finished.")
             self.finished.emit({"rvmap": str(rvmap), "files": [str(f) for f in files],
-                                "report": str(report)})
+                                "report": str(report),
+                                "reference": str(self._options.reference_fasta or "")})
         except JobCancelledError:
             self.failed.emit(CANCELLED_MESSAGE)
         except MapReferenceError as exc:
@@ -1294,7 +1295,7 @@ class MapReferenceWorker(QObject):
         except Exception as exc:  # noqa: BLE001 - surface to the UI
             self.failed.emit(_format_cli_failure(exc))
 
-    def _postprocess_sam_outputs(self, files: list, progress) -> list[Path]:
+    def _postprocess_sam_outputs(self, files: list, progress, rvmap=None) -> list[Path]:
         """Optional sort+index (and delete SAM) after mapping writes SAM."""
         from repeatviewer.backends.map_reference import MapReferenceError
         from repeatviewer.backends.samtools_tools import SamtoolsError, sort_alignment
@@ -1331,6 +1332,11 @@ class MapReferenceWorker(QObject):
                     raise MapReferenceError(
                         f"Sorted {path.name}, but could not delete the SAM:\n{exc}"
                     ) from exc
+                bam = next((Path(p) for p in created if Path(p).suffix.lower() == ".bam"), None)
+                if rvmap is not None and bam is not None:
+                    from repeatviewer.backends.map_reference import retarget_rvmap_alignment
+
+                    retarget_rvmap_alignment(Path(rvmap), path, bam)
             else:
                 out.append(path)
         # Preserve order / uniqueness while keeping Path objects.
@@ -5766,6 +5772,7 @@ class MainWindow(
             initial=self._map_options,
             files=files,
             project_genome=self._genome_path_resolved(),
+            project=self._project,
             parent=self,
         )
 
@@ -5839,6 +5846,17 @@ class MainWindow(
     def _on_map_finished(self, result) -> None:
         rvmap = Path(result["rvmap"])
         created = [Path(p) for p in result["files"] if Path(p).is_file()]
+        # The genome browser finds the reference through the .rvmap; without one
+        # (Generate rvmap off) remember it for the BAM / SAM so it opens drawn
+        # instead of "Please check if the reference genome is correct".
+        reference = Path(str(result.get("reference") or "")).expanduser()
+        if reference.is_file():
+            from repeatviewer.backends.map_reference import is_alignment_path
+            from repeatviewer.widgets.light_genome_browser import remember_reference
+
+            for p in created:
+                if is_alignment_path(p) and p.suffix.lower() != ".paf":
+                    remember_reference(p, reference)
         if self._current_folder:
             # Aligner file (.paf / .sam / .bam), .rvmap, and optional FASTA/TSV
             # sit next to the input. Temporary <stem>_details is removed after the run.
@@ -6582,10 +6600,15 @@ class MainWindow(
         visualize_menu.addAction("&Dotplot", self._open_flexidot_dialog)
         visualize_menu.addSeparator()
         self._populate_te_visualization_menu(visualize_menu)
-        tools_menu.addAction(
-            "&Mapping",
+        # Mapping submenu mirrors Search: tool first, then Define Genome
+        # (Manage Database) to pick the reference genome / database.
+        map_menu = tools_menu.addMenu("&Mapping")
+        map_menu.addAction(
+            "&Minimap2 / HISAT2",
             lambda: self._open_map_dialog(require_selection=False),
         )
+        map_menu.addSeparator()
+        map_menu.addAction("Define &Genome…", self._open_manage_references)
         tools_menu.addAction("&Samtools", self._open_samtools_dialog)
         tools_menu.addAction(
             "T&ree",

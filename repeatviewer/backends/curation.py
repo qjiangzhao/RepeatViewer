@@ -1018,39 +1018,54 @@ def run_on_sequence(
                 Path(f"{seq_path}_{combined_suffix[enabled_methods[-1]]}.fa")
             )
         )
-        with tempfile.TemporaryDirectory(prefix="repeatviewer_msa_clean_") as temp_dir:
-            current = str(seq_path)
-            for index, method in enumerate(enabled_methods):
-                is_last = index == len(enabled_methods) - 1
-                output = (
-                    final_output
-                    if is_last
-                    else str(Path(temp_dir) / f"stage_{index + 1}.fa")
-                )
-                if method == "msa_clean_div":
-                    crop_end_div(
-                        current,
-                        output,
-                        threshold=div.threshold,
-                        window_size=div.window_size,
+        from repeatviewer.backends.msa_fast import clean_pipeline
+
+        stage_params = {
+            "msa_clean_gappy": (
+                "gappy",
+                (g.gap_threshold, g.simi_check_gap_thr, g.similarity_thr, g.min_nucleotide),
+            ),
+            "msa_clean_div": ("div", (div.threshold, div.window_size)),
+            "msa_clean_gap": ("gap", (gap.gap_threshold, gap.window_size)),
+        }
+        # All steps in memory: same output as chaining them through files
+        # (below), which is still used for unusual input.
+        if not clean_pipeline(
+            str(seq_path), final_output, [stage_params[m] for m in enabled_methods]
+        ):
+            with tempfile.TemporaryDirectory(prefix="repeatviewer_msa_clean_") as temp_dir:
+                current = str(seq_path)
+                for index, method in enumerate(enabled_methods):
+                    is_last = index == len(enabled_methods) - 1
+                    output = (
+                        final_output
+                        if is_last
+                        else str(Path(temp_dir) / f"stage_{index + 1}.fa")
                     )
-                elif method == "msa_clean_gap":
-                    crop_end_gap(
-                        current,
-                        output,
-                        gap_threshold=gap.gap_threshold,
-                        window_size=gap.window_size,
-                    )
-                else:
-                    remove_gaps_with_similarity_check(
-                        current,
-                        output,
-                        gap_threshold=g.gap_threshold,
-                        simi_check_gap_thr=g.simi_check_gap_thr,
-                        similarity_thr=g.similarity_thr,
-                        min_nucleotide=g.min_nucleotide,
-                    )
-                current = output
+                    if method == "msa_clean_div":
+                        crop_end_div(
+                            current,
+                            output,
+                            threshold=div.threshold,
+                            window_size=div.window_size,
+                        )
+                    elif method == "msa_clean_gap":
+                        crop_end_gap(
+                            current,
+                            output,
+                            gap_threshold=gap.gap_threshold,
+                            window_size=gap.window_size,
+                        )
+                    else:
+                        remove_gaps_with_similarity_check(
+                            current,
+                            output,
+                            gap_threshold=g.gap_threshold,
+                            simi_check_gap_thr=g.simi_check_gap_thr,
+                            similarity_thr=g.similarity_thr,
+                            min_nucleotide=g.min_nucleotide,
+                        )
+                    current = output
         created.append(final_output)
 
     elif func_name in {"msa_clean_div", "msa_clean_gap"}:

@@ -661,6 +661,71 @@ def _elide_middle(fm: QFontMetrics, text: str, width: int) -> str:
     return ell
 
 
+# Hover magnifier for sequence names: names drawn below this point size (or
+# cut off with "…") show at a readable size in a small popup under the cursor.
+_NAME_MAGNIFY_BELOW_PT = 11
+_NAME_MAGNIFY_PT = 15
+
+
+class _NameMagnifier(QLabel):
+    """Frameless popup that shows one sequence name at a readable size."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setContentsMargins(0, 0, 0, 0)
+        self._key: tuple | None = None
+
+    def show_name(
+        self,
+        text: str,
+        point_size: int,
+        anchor: QPoint,
+        *,
+        dark: bool,
+        bold: bool,
+        color: QColor | None = None,
+    ) -> None:
+        key = (text, int(point_size), bool(dark), bool(bold), color.name() if color else "")
+        if key != self._key:
+            self._key = key
+            font = QFont(self.font())
+            font.setPointSize(int(point_size))
+            font.setBold(bool(bold))
+            self.setFont(font)
+            bg = "#2b2d31" if dark else "#ffffff"
+            border = "#5a5d63" if dark else "#9aa3ad"
+            fg = color.name() if color is not None else ("#f2f2f2" if dark else "#1b1b1b")
+            self.setStyleSheet(
+                f"QLabel {{ background-color: {bg}; color: {fg}; "
+                f"border: 1px solid {border}; border-radius: 4px; padding: 3px 8px; }}"
+            )
+            self.setText(text)
+            self.adjustSize()
+        # Keep the popup on the screen holding the anchor.
+        pos = QPoint(anchor.x(), anchor.y() - self.height() // 2)
+        screen = QGuiApplication.screenAt(anchor)
+        if screen is not None:
+            area = screen.availableGeometry()
+            if pos.x() + self.width() > area.right():
+                pos.setX(max(area.left(), area.right() - self.width()))
+            pos.setY(max(area.top(), min(pos.y(), area.bottom() - self.height())))
+        if self.pos() != pos:
+            self.move(pos)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+
+    def hide_name(self) -> None:
+        if self.isVisible():
+            self.hide()
+
+
 class _NamesColumn(QWidget):
     """Sequence names; row geometry matches the tracks canvas exactly."""
 
@@ -694,6 +759,10 @@ class _NamesColumn(QWidget):
         # Elided name cache: invalidate on ids / width / font size.
         self._elided_labels: list[str] = []
         self._elided_labels_key: tuple | None = None
+        # Readable-size popup for names that are drawn too small / cut off.
+        self._magnifier: _NameMagnifier | None = None
+        self._magnified_row = -1
+        self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
@@ -725,6 +794,7 @@ class _NamesColumn(QWidget):
         self._row_heights = list(heights)
         self._selected_rows = set(selected)
         self._elided_labels_key = None
+        self._hide_magnifier()
         min_w = _name_column_min_width(QFontMetrics(self._label_font()), len(record_ids))
         w = max(min_w, int(width))
         h = max(_MIN_ROW_HEIGHT, int(content_height))
@@ -837,7 +907,68 @@ class _NamesColumn(QWidget):
         self._elided_labels_key = key
         return labels
 
+    def _hide_magnifier(self) -> None:
+        self._magnified_row = -1
+        if self._magnifier is not None:
+            self._magnifier.hide_name()
+
+    def _update_magnifier(self, pos: QPointF) -> None:
+        """Show the hovered name big when it is drawn small or cut off."""
+        y = float(pos.y())
+        row = -1
+        if self._row_tops and 0 <= pos.x() < self.width():
+            candidate = self._row_at_y(y)
+            if 0 <= candidate < len(self._record_ids):
+                top = self._row_tops[candidate]
+                # Only the row band itself (plus a little slack), not far gaps.
+                if top - 2 <= y <= top + self._row_heights[candidate] + 2:
+                    row = candidate
+        if row < 0:
+            self._hide_magnifier()
+            return
+        full = f"{row + 1}. {self._record_ids[row]}"
+        small = int(self._label_point_size) < _NAME_MAGNIFY_BELOW_PT
+        elided = False
+        if not small:
+            fm = QFontMetrics(self._label_font())
+            avail = max(0, self.width() - 2 * _NAME_PAD)
+            labels = self._ensure_elided_labels(fm, avail)
+            elided = row < len(labels) and labels[row] != full
+        if not (small or elided):
+            self._hide_magnifier()
+            return
+        if self._magnifier is None:
+            self._magnifier = _NameMagnifier(self)
+        emphasize = self._standard_row is not None and row == self._standard_row
+        point = max(_NAME_MAGNIFY_PT, int(self._label_point_size))
+        top = self._row_tops[row]
+        center_y = int(top + self._row_heights[row] / 2)
+        anchor = self.mapToGlobal(QPoint(int(pos.x()) + 16, center_y))
+        self._magnified_row = row
+        self._magnifier.show_name(
+            full,
+            point,
+            anchor,
+            dark=_is_dark(self),
+            bold=emphasize,
+            color=self._standard_name_color() if emphasize else None,
+        )
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hide_magnifier()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._hide_magnifier()
+        super().hideEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        # Scrolling moves rows under a still cursor; drop the stale popup.
+        self._hide_magnifier()
+        super().wheelEvent(event)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        self._hide_magnifier()
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_origin = QPointF(event.position())
             self._dragging = False
@@ -851,6 +982,7 @@ class _NamesColumn(QWidget):
         super().mousePressEvent(event)
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        self._hide_magnifier()
         row = self._row_at_y(event.pos().y())
         self.contextMenuRequested.emit(event.globalPos(), int(row))
         event.accept()
@@ -883,6 +1015,8 @@ class _NamesColumn(QWidget):
                 self.rowsPixelPreview.emit(y0, y1)
             event.accept()
             return
+        if not event.buttons():
+            self._update_magnifier(event.position())
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802

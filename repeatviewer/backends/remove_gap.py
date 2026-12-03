@@ -3,6 +3,8 @@ import os
 import click
 from Bio import AlignIO
 
+from repeatviewer.backends import msa_fast
+
 
 def calc_conservation(col):
     """
@@ -25,6 +27,41 @@ def calc_conservation(col):
 
 
 def remove_gaps_with_similarity_check(
+    input_file,
+    output_file,
+    gap_threshold,
+    simi_check_gap_thr,
+    similarity_thr,
+    min_nucleotide,
+):
+    """
+    Remove gappy columns (fast NumPy version; same rules and output as
+    :func:`_remove_gaps_with_similarity_check_legacy`, which is used for
+    unusual input such as non-ASCII files).
+    """
+    if not os.path.isfile(input_file):
+        raise FileNotFoundError(f"The file '{input_file}' does not exist.")
+    aln = msa_fast.read_fasta_alignment(input_file)
+    if aln is None:
+        return _remove_gaps_with_similarity_check_legacy(
+            input_file,
+            output_file,
+            gap_threshold,
+            simi_check_gap_thr,
+            similarity_thr,
+            min_nucleotide,
+        )
+    if aln.matrix.shape[0] < 5:
+        raise ValueError('Number of sequences is less than 5. Cannot remove gaps.')
+    keep = msa_fast.gappy_keep_columns(
+        aln.matrix, gap_threshold, simi_check_gap_thr, similarity_thr, min_nucleotide
+    )
+    titles = msa_fast.fasta_title_lines(aln.ids, aln.descriptions)
+    msa_fast.write_fasta_alignment(output_file, titles, aln.matrix, columns=keep)
+    return output_file
+
+
+def _remove_gaps_with_similarity_check_legacy(
     input_file,
     output_file,
     gap_threshold,
