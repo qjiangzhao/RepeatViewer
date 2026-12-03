@@ -6,6 +6,8 @@ from Bio.Align import MultipleSeqAlignment
 from Bio.Seq import Seq
 from Bio.SeqRecord import SeqRecord
 
+from repeatviewer.backends import msa_fast
+
 
 class CropEndByGap:
     def __init__(self, input_file, gap_threshold=0.05, window_size=300):
@@ -129,6 +131,18 @@ class CropEndByGap:
 
 
 def crop_end_gap(input_file, output_file, gap_threshold, window_size):
+    """Crop row ends by gap (fast NumPy version of :class:`CropEndByGap`)."""
+    if not os.path.isfile(input_file):
+        raise FileNotFoundError(f"The file '{input_file}' does not exist.")
+    aln = msa_fast.read_fasta_alignment(input_file)
+    if aln is None or aln.has_duplicate_ids or not isinstance(window_size, int) or isinstance(window_size, bool) or window_size <= 0:
+        return _crop_end_gap_legacy(input_file, output_file, gap_threshold, window_size)
+    start, end = msa_fast.crop_gap_positions(aln.matrix, gap_threshold, int(window_size))
+    titles = msa_fast.fasta_title_lines(aln.ids, [''] * len(aln.ids))
+    msa_fast.write_fasta_alignment(output_file, titles, aln.matrix, crop=(start, end))
+
+
+def _crop_end_gap_legacy(input_file, output_file, gap_threshold, window_size):
     if os.path.isfile(input_file):
         crop_end_gap_object = CropEndByGap(
             input_file, gap_threshold=gap_threshold, window_size=window_size
