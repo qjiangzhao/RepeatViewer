@@ -87,6 +87,7 @@ from repeatviewer.views.tool_dialogs import (
     tool_params_dialog_width,
 )
 from repeatviewer.widgets.help_button import field_with_help
+from repeatviewer.widgets.selected_inputs_label import with_selected_inputs_labels
 
 ENGINE_TABS = (TREE_ENGINE_IQTREE, TREE_ENGINE_FASTME, TREE_ENGINE_FASTTREE)
 _ENGINE_TITLES = {
@@ -296,6 +297,7 @@ class _SummaryLoader(QThread):
             )
 
 
+@with_selected_inputs_labels
 class TreeParamsDialog(QDialog):
     """Build a phylogenetic tree from the selected or defined FASTA file(s)."""
 

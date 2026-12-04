@@ -599,6 +599,15 @@ from repeatviewer.job_options import (
     TsdSearchOptions,
 )
 from repeatviewer.views.samtools_dialog import SamtoolsParamsDialog
+from repeatviewer.backends.name_index import NameIndex
+from repeatviewer.views.find_files_dialog import FindFilesDialog, NameIndexNotifier
+from repeatviewer.keyboard_shortcuts import (
+    DELETE_FILES_KEY,
+    FIND_FILES_KEY,
+    SHOW_SHORTCUTS_KEY,
+    KeyboardShortcutsDialog,
+    show_shortcut,
+)
 from repeatviewer.views.tool_dialogs import (
     AlignParamsDialog,
     BlastParamsDialog,
@@ -696,6 +705,11 @@ from repeatviewer.widgets.file_list_table import (
 )
 from repeatviewer.widgets.preview_tabs import PreviewTabWidget, is_previewable_file, preview_path_priority
 from repeatviewer.widgets.task_progress import TaskProgressPanel
+from repeatviewer.widgets.selected_inputs_label import (
+    notify_selection_changed as _notify_selected_inputs_changed,
+    set_fixed_selected_inputs as _set_fixed_selected_inputs,
+    set_selection_provider as _set_selected_inputs_provider,
+)
 from repeatviewer.widgets.database_index_runner import DatabaseIndexRunner
 
 ROLE_PATH = Qt.ItemDataRole.UserRole
@@ -745,7 +759,6 @@ _EXTRACT_PICK_LIST_MAX_RECORDS = 10_000
 # Confirm before scattering this many single-sequence files into a folder.
 _EXTRACT_MANY_FILES_WARNING = 200
 # sseqid in a RepeatViewer BLAST table: the genome sequence that was hit.
-_BLAST_SUBJECT_COLUMN = 2
 
 
 def _is_extract_source(path: Path) -> bool:
@@ -2386,7 +2399,9 @@ class FolderTreeWidget(QTreeWidget):
         folders = [folder for folder, _item in folder_items]
         menu = QMenu(self)
 
-        menu.addAction("Add Folder…", self.add_folder_requested.emit)
+        show_shortcut(
+            menu.addAction("Add Folder…", self.add_folder_requested.emit), "Ctrl+Shift+O"
+        )
         if len(folders) == 1:
             suggested = folders[0]
         else:
@@ -2396,16 +2411,24 @@ class FolderTreeWidget(QTreeWidget):
         if len(folders) <= 1:
             # The dialog picks the destination, so this is offered even with nothing
             # selected — it falls back to the workspace roots.
-            menu.addAction(
-                "Create Folder…",
-                lambda f=suggested: self.create_folder_requested.emit(f),
+            show_shortcut(
+                menu.addAction(
+                    "Create Folder…",
+                    lambda f=suggested: self.create_folder_requested.emit(f),
+                ),
+                "Ctrl+Shift+N",
             )
 
         if folders:
             menu.addSeparator()
             if len(folders) == 1:
                 folder = folders[0]
-                menu.addAction("Rename folder", lambda: self.rename_folder_requested.emit(folder))
+                show_shortcut(
+                    menu.addAction(
+                        "Rename folder", lambda: self.rename_folder_requested.emit(folder)
+                    ),
+                    Qt.Key.Key_F2,
+                )
                 menu.addAction(
                     "Copy Path",
                     lambda fs=list(folders): self._copy_folder_paths_to_clipboard(fs),
@@ -2434,9 +2457,12 @@ class FolderTreeWidget(QTreeWidget):
                     move_down.setEnabled(0 <= idx < self.topLevelItemCount() - 1)
                 window = self.window()
                 if hasattr(window, "_clipboard_can_paste") and window._clipboard_can_paste():
-                    menu.addAction(
-                        "Paste",
-                        lambda f=folder: self.paste_to_folder_requested.emit(f),
+                    show_shortcut(
+                        menu.addAction(
+                            "Paste",
+                            lambda f=folder: self.paste_to_folder_requested.emit(f),
+                        ),
+                        QKeySequence.StandardKey.Paste,
                     )
             else:
                 menu.addAction(
@@ -3051,6 +3077,7 @@ class MainWindow(
         self._blast_params_dialog = None
         self._hmmer_params_dialog = None
         self._samtools_params_dialog = None
+        self._annotation_extract_dialog = None
         self._add_blast_database_dialog = None
         self._command_plugin_dialog: CommandPluginDesignerDialog | None = None
         self._plugin_run_dialog: UserCommandRunDialog | None = None
@@ -3058,6 +3085,11 @@ class MainWindow(
         self._blast_options = load_blast_options()
         self._hmmer_options = load_hmmer_options()
         self._samtools_options = load_samtools_options()
+        from repeatviewer.views.annotation_extract_dialog import (
+            load_annotation_extract_settings,
+        )
+
+        self._annotation_extract_settings = load_annotation_extract_settings()
         self._fastga_options = load_fastga_options()
         self._tree_options = load_tree_options()
         self._map_options = load_map_options()
@@ -3119,6 +3151,11 @@ class MainWindow(
         self._selection_preview_timer.setSingleShot(True)
         self._selection_preview_timer.setInterval(250)
         self._selection_preview_timer.timeout.connect(self._refresh_selection_preview)
+        # "Use selected sequences" lists in tool windows follow the Files panel.
+        self._selected_inputs_timer = QTimer(self)
+        self._selected_inputs_timer.setSingleShot(True)
+        self._selected_inputs_timer.setInterval(60)
+        self._selected_inputs_timer.timeout.connect(_notify_selected_inputs_changed)
         self._selection_preview_limit_note: str | None = None
         # Files shown in the last combined view; a refresh only acts when the
         # set changes, so a tool result opened afterwards is not replaced.
@@ -3173,7 +3210,7 @@ class MainWindow(
         self._folder_tree.folder_clicked.connect(self._on_folder_clicked_for_path_fill)
         self._folder_tree.files_dropped_to_folder.connect(self._copy_files_to_folder)
         self._folder_tree.folder_dropped.connect(
-            lambda folder: self._add_root_folder(folder, unhide=True, warn_spaces=True),
+            self._add_folder_from_user,
         )
 
         self._file_list = FileListTableWidget()
@@ -3183,6 +3220,11 @@ class MainWindow(
         self._file_list.itemDoubleClicked.connect(self._on_file_double_clicked)
         self._file_list.dragStarted.connect(self._on_file_list_drag_started)
         self._file_list.selectionSetChanged.connect(self._selection_preview_timer.start)
+        self._file_list.selectionSetChanged.connect(self._selected_inputs_timer.start)
+        self._file_list.currentItemChanged.connect(
+            lambda *_: self._selected_inputs_timer.start()
+        )
+        _set_selected_inputs_provider(self._selected_files)
         self._file_list.open_in_preview_requested.connect(self._open_files_in_preview)
         self._file_list.open_in_preview_tab_requested.connect(self._open_files_in_preview_tabs)
         self._file_list.open_in_text_editor_requested.connect(self._open_selected_in_text_editor)
@@ -3199,6 +3241,9 @@ class MainWindow(
         )
         self._file_list.extract_hit_subjects_requested.connect(
             self._extract_sequences_from_hit_table
+        )
+        self._file_list.extract_annotation_sequences_requested.connect(
+            self._extract_sequences_from_annotation
         )
         self._file_list.group_sequences_requested.connect(self._group_sequences)
         self._file_list.new_folder_with_files_requested.connect(
@@ -3239,6 +3284,11 @@ class MainWindow(
         self._apply_browser_panel_font()
         self._fs_watcher = QFileSystemWatcher(self)
         self._fs_watcher.directoryChanged.connect(self._on_watched_directory_changed)
+        # Names of every file and folder under the workspace folders, for
+        # File > Search Files… (built and refreshed off the GUI thread).
+        self._name_index_notifier = NameIndexNotifier(self)
+        self._name_index = NameIndex(on_changed=self._name_index_notifier.changed.emit)
+        self._find_files_dialog: FindFilesDialog | None = None
         self._fs_refresh_timer = QTimer(self)
         self._fs_refresh_timer.setSingleShot(True)
         self._fs_refresh_timer.setInterval(400)
@@ -3365,6 +3415,60 @@ class MainWindow(
             return
         self._folder_tree.select_folder_item(item)
 
+    # ------------------------------------------------ Find Files and Folders
+    def _show_find_files(self) -> None:
+        """File > Search Files…: search every workspace folder by name."""
+        dialog = self._find_files_dialog
+        if dialog is None:
+            dialog = FindFilesDialog(
+                self._name_index,
+                self._name_index_notifier,
+                reveal=self._reveal_found_path,
+                accept_entry=self._find_files_accepts,
+                reveal_in_file_manager=self._reveal_in_file_manager,
+                parent=self,
+            )
+            self._find_files_dialog = dialog
+        dialog.open_find()
+
+    def _find_files_accepts(self, path: Path, is_dir: bool) -> bool:
+        """Leave out files the Files panel hides (BLAST index sidecars, caches…)."""
+        return is_dir or not self._is_hidden_browser_file(path)
+
+    def _note_name_index_change(self, directory: str) -> None:
+        dialog = self._find_files_dialog
+        if dialog is not None and dialog.isVisible():
+            self._name_index.refresh_path(Path(directory))
+        else:
+            self._name_index.mark_stale(Path(directory))
+
+    def _reveal_found_path(self, path: Path, is_dir: bool) -> None:
+        """Select a Find result in the Folders tree (and Files panel for a file)."""
+        try:
+            target = path.expanduser().resolve()
+        except OSError:
+            target = path.expanduser()
+        if not (target.is_dir() if is_dir else target.is_file()):
+            self._name_index.refresh_path(target)
+            self._set_status_message(
+                f"No longer there: {target.name}", 5000, override_file_link=True
+            )
+            return
+        folder = target if is_dir else target.parent
+        # A filter that would hide the result is cleared.
+        folder_needle = self._folder_filter.text().strip().lower()
+        if folder_needle and folder_needle not in folder.name.lower():
+            self._folder_filter.clear()
+        file_needle = self._file_filter.text().strip().lower()
+        if not is_dir and file_needle and file_needle not in target.name.lower():
+            self._file_filter.clear()
+        if is_dir:
+            self._navigate_to_folder(target, record_history=True, open_preview=False)
+            self._folder_tree.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self._locate_status_file_in_files_panel(target)
+            self._file_list.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def _update_directory_watchers(self) -> None:
         watched: set[str] = set()
         for root in self._collect_root_folders():
@@ -3380,8 +3484,11 @@ class MainWindow(
         to_add = sorted(watched - current)
         if to_add:
             self._fs_watcher.addPaths(to_add)
+        # Folders added or removed: index the new trees, drop the old ones.
+        self._name_index.set_roots(self._collect_root_folders())
 
     def _on_watched_directory_changed(self, directory: str) -> None:
+        self._note_name_index_change(directory)
         if time.monotonic() < self._watcher_refresh_suppressed_until:
             return
         # Tool jobs write many files into the open folder. Rebuilding a large
@@ -3769,6 +3876,10 @@ class MainWindow(
         if self._preview_tabs is not None and not self._preview_tabs.confirm_close_pages(
             self._preview_tabs.unsaved_pages()
         ):
+            event.ignore()
+            return
+        # Split View panes and Duplicate windows hold their own unsaved edits.
+        if self._preview_tabs is not None and not self._preview_tabs.confirm_close_split_views():
             event.ignore()
             return
         # The Primers and Probes workspace can hold unsaved annotation edits too.
@@ -5328,49 +5439,159 @@ class MainWindow(
             self._extract_thread = None
 
     def _extract_sequences_from_hit_table(self, blast_txt: object = None) -> None:
-        """Right-click a *_b.txt: extract the genome sequences it hit.
+        """BLAST output now opens the combined Extract Sequences window."""
+        self._extract_sequences_from_annotation(blast_txt)
 
-        Reads the ``sseqid`` column itself, so no ID list has to be made by
-        hand. The subject FASTA is the genome the BLAST ran against -- taken
-        from the ``*.lnk.fa`` reference link written beside the results, then
-        the project genome, and only then asked for.
+    def _extract_sequences_from_annotation(self, annotation: object = None) -> None:
+        """Sequence > Extract Sequences from GFF/GTF/BED/BLAST -> FASTA.
+
+        BLAST output (any -outfmt) gives the hit regions or the whole subject
+        sequences; see views/annotation_extract_dialog.py.
+
+        The genome opens on the Manage Database reference genome every time;
+        another genome picked in the dialog is used for that run only.
         """
-        from repeatviewer.backends.sequence_compose import (
-            SequenceComposeError,
-            read_id_file,
-        )
+        from repeatviewer.backends.annotation_extract import is_extractable_annotation
 
-        if isinstance(blast_txt, (str, Path)):
-            table = Path(blast_txt).expanduser().resolve()
+        if isinstance(annotation, (str, Path)):
+            inputs = [Path(annotation).expanduser().resolve()]
         else:
-            selected = [p for p in self._selected_files() if is_blast_table_file(p)]
-            if len(selected) != 1:
-                QMessageBox.information(
-                    self,
-                    "Extract subject sequences",
-                    "Select one BLAST hit table (*_b.txt).",
-                )
-                return
-            table = selected[0].resolve()
+            inputs = [
+                p for p in self._selected_files()
+                if p.is_file() and is_extractable_annotation(p)
+            ]
+        self._open_annotation_extract_dialog(inputs=inputs or None)
 
-        try:
-            parsed = read_id_file(table, column=_BLAST_SUBJECT_COLUMN)
-        except SequenceComposeError as exc:
-            QMessageBox.warning(self, "Extract subject sequences", str(exc))
+    def _sync_annotation_extract_dialog_from_files(
+        self, clicked_path: Path | None = None
+    ) -> None:
+        dialog = self._annotation_extract_dialog
+        if dialog is None or not dialog.isVisible() or clicked_path is None:
             return
-        if not parsed.ids:
+        if not dialog.apply_path_from_panel(clicked_path):
+            dialog.set_panel_files(self._selected_files())
+
+    def _open_annotation_extract_dialog(self, inputs: list[Path] | None = None) -> None:
+        """BLAST-style Extract window: GFF3/GTF/BED features -> FASTA (own code)."""
+        from repeatviewer.views.annotation_extract_dialog import (
+            AnnotationExtractDialog,
+            managed_genome_choices,
+        )
+        from repeatviewer.views.dialog_polish import prepare_params_dialog_for_show
+
+        dialog = self._annotation_extract_dialog
+        if dialog is not None and dialog.isVisible():
+            self._dismiss_open_tool_dialogs(keep=dialog)
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        self._dismiss_open_tool_dialogs()
+        # The genome opens on the Manage Database reference genome every time.
+        genomes, reference = managed_genome_choices(self)
+        dialog = AnnotationExtractDialog(
+            initial=self._annotation_extract_settings,
+            genomes=genomes,
+            reference=reference,
+            inputs=inputs,
+            panel_files=self._selected_files(),
+            project=self._project,
+            genome_source=lambda: managed_genome_choices(self),
+            parent=self,
+        )
+        self._configure_app_floating_dialog(dialog)
+        self._annotation_extract_dialog = dialog
+        dialog.finished.connect(self._on_annotation_extract_dialog_finished)
+        prepare_params_dialog_for_show(dialog)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_annotation_extract_dialog_finished(self, result: int) -> None:
+        from repeatviewer.views.annotation_extract_dialog import (
+            TITLE,
+            AnnotationExtractWorker,
+            planned_outputs,
+            save_annotation_extract_settings,
+        )
+        from repeatviewer.widgets.file_conflict import confirm_existing_file_path
+
+        dialog = self._annotation_extract_dialog
+        self._annotation_extract_dialog = None
+        QTimer.singleShot(0, self._repair_browser_chrome)
+        if dialog is None or result != int(QDialog.DialogCode.Accepted):
+            return
+        settings = dialog.settings()
+        self._annotation_extract_settings = settings
+        save_annotation_extract_settings(settings)
+        if not dialog.should_run():
+            self._set_status_message("Extract settings saved", 4000)
+            return
+        files = dialog.run_files(panel_files=self._selected_files())
+        genome = dialog.genome_path()
+        if not files or genome is None:
             QMessageBox.information(
-                self,
-                "Extract subject sequences",
-                f"No subject names found in {table.name}.",
+                self, TITLE,
+                "Select one or more GFF3, GTF, BED or BLAST output files and a "
+                "genome FASTA.",
             )
             return
+        jobs = []
+        for annotation, proposed in planned_outputs(files, settings, dialog):
+            output = confirm_existing_file_path(
+                self, proposed, title=TITLE,
+                informative="Overwrite the existing file, or save under a different name?",
+            )
+            if output is None:
+                return
+            jobs.append((annotation, output))
+        worker = AnnotationExtractWorker(
+            jobs, settings, genome, cancel=self._job_cancel,
+            cancelled_message=CANCELLED_MESSAGE,
+        )
+        self._attach_process_monitor(
+            worker,
+            title=TITLE,
+            enabled=bool(settings.show_process_window),
+            tool_key="annotation_extract",
+            close_when_finished=bool(settings.close_process_window_when_finished),
+        )
+        self._start_background_job(
+            worker,
+            job_title=TITLE,
+            total_steps=100,
+            source_files=files,
+            on_finished=self._on_annotation_extract_finished,
+            on_failed=self._on_annotation_extract_failed,
+        )
 
-        subject = self._subject_fasta_for_hit_table(table)
-        if subject is None:
+    @Slot(object)
+    def _on_annotation_extract_finished(self, result) -> None:
+        created = [Path(p) for p in result.get("files", []) if Path(p).is_file()]
+        if self._current_folder:
+            self._populate_file_list(
+                self._current_folder,
+                new_outputs=created,
+                source_files=getattr(self, "_last_job_source_files", []),
+                open_preview=False,
+            )
+        if created:
+            self._auto_open_outputs(created[:1])
+        shown = created[0].name if created else "Extract"
+        self._set_status_message(
+            f"Extracted sequences — {shown}", 12000, override_file_link=True
+        )
+        notes = [str(n) for n in result.get("notes", []) if str(n).strip()]
+        if notes:
+            QMessageBox.information(
+                self, "Extract Sequences", "\n\n".join(notes[:8])
+            )
+
+    @Slot(str)
+    def _on_annotation_extract_failed(self, error: str) -> None:
+        if error.strip() == CANCELLED_MESSAGE:
             return
-        self._extract_sequences_from_list(
-            subject, initial_ids="\n".join(parsed.ids), initial_column=1
+        QMessageBox.warning(
+            self, "Extract Sequences", error.strip() or "Unknown error."
         )
 
     def _subject_fasta_for_hit_table(self, table: Path) -> Path | None:
@@ -5611,6 +5832,9 @@ class MainWindow(
             files=files,
             parent=self,
         )
+        if files:
+            # Run uses the files selected when this window opened; show those.
+            _set_fixed_selected_inputs(dialog, files)
 
         def _accepted(d) -> None:
             self._tree_options = d.options()
@@ -5775,6 +5999,9 @@ class MainWindow(
             project=self._project,
             parent=self,
         )
+        if files:
+            # Run uses the files selected when this window opened; show those.
+            _set_fixed_selected_inputs(dialog, files)
 
         def _accepted(d) -> None:
             self._map_options = d.options()
@@ -6528,6 +6755,11 @@ class MainWindow(
         new_folder_action = file_menu.addAction("New &Folder…", lambda: self._create_folder(None))
         new_folder_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
         new_folder_action.setStatusTip("Create a folder inside the current workspace folder")
+        search_files_action = file_menu.addAction("Search Files…", self._show_find_files)
+        search_files_action.setShortcut(QKeySequence(FIND_FILES_KEY))
+        search_files_action.setStatusTip(
+            "Search every file and folder in the Folders panel by name"
+        )
         file_menu.addSeparator()
         refs_action = file_menu.addAction(
             "Manage &Database…", self._open_manage_references
@@ -6558,8 +6790,8 @@ class MainWindow(
         seq_menu.addAction("Combine Sequences to One File", self._group_sequences)
         seq_menu.addAction("Extract Sequences from File", self._extract_sequences_from_list)
         seq_menu.addAction(
-            "Extract subject sequences from hit table",
-            self._extract_sequences_from_hit_table,
+            "Extract Sequences from GFF/GTF/BED/BLAST…",
+            self._extract_sequences_from_annotation,
         )
         seq_menu.addSeparator()
         seq_menu.addAction(
@@ -6651,6 +6883,12 @@ class MainWindow(
         help_menu.addAction(f"{APP_DISPLAY_NAME} Manual (PDF)", self._open_user_manual_pdf)
         help_menu.addAction("&Primers and Probes Manual", self._open_primers_manual)
         help_menu.addSeparator()
+        shortcuts_action = help_menu.addAction(
+            "&Keyboard Shortcuts", self._show_keyboard_shortcuts
+        )
+        shortcuts_action.setShortcut(QKeySequence(SHOW_SHORTCUTS_KEY))
+        shortcuts_action.setStatusTip("List every keyboard shortcut in the app")
+        help_menu.addSeparator()
         help_menu.addAction(f"&About {APP_DISPLAY_NAME}", self._show_about)
         self._connect_menu_operation_logging()
         self._rebuild_top_toolbar()
@@ -6729,9 +6967,11 @@ class MainWindow(
             self._edit_paste_reverse_complement,
             "Ctrl+Shift+V",
         )
-        # No key on purpose: Del/Backspace keep their panel-scoped shortcuts
-        # (file panel, Annotation view), so the destructive key is not rerouted.
-        add("delete", "Delete", self._edit_delete)
+        # ⌘⌫ (Ctrl+Backspace) deletes the selected files. Plain Del/Backspace
+        # keep their panel-scoped shortcuts (file panel, Annotation view), so
+        # they are not put here; anywhere but the file panel the key is passed
+        # on to the focused widget (text boxes delete to line start as usual).
+        add("delete", "Delete", self._edit_delete, DELETE_FILES_KEY)
         add("select_all", "Select All", self._edit_select_all, std.SelectAll)
         menu.addSeparator()
         add("rename", "Rename…", self._edit_rename, Qt.Key.Key_F2)
@@ -6967,9 +7207,12 @@ class MainWindow(
             self._edit_forward_key("paste", QKeySequence.StandardKey.Paste)
 
     def _edit_delete(self) -> None:
-        # Menu only: deletes files only when the file panel has focus.
+        # Deletes files only when the file panel has focus (same confirmation
+        # as right-click > Delete); elsewhere the key goes to the focused widget.
         if self._edit_focus()[0] == "files":
             self._delete_selected_shortcut()
+        else:
+            self._edit_forward_key("delete", DELETE_FILES_KEY)
 
     def _edit_select_all(self) -> None:
         # Every widget already knows its own Select All (the file panel selects
@@ -9046,7 +9289,48 @@ class MainWindow(
             start = str(self._current_folder)
         picked = QFileDialog.getExistingDirectory(self, "Select folder", start)
         if picked:
-            self._add_root_folder(Path(picked), unhide=True, warn_spaces=True)
+            self._add_folder_from_user(Path(picked))
+
+    def _add_folder_from_user(self, folder: Path) -> None:
+        """Add Folder… / drop on the panel: say so when the folder is already shown.
+
+        Same top-level folder → select it. Subfolder of a listed folder → offer to
+        reveal it there. Parent of listed folders → offer to fold them into it.
+        """
+        from repeatviewer.views.folder_overlap import (
+            ask_contains_existing,
+            ask_inside_existing,
+            find_folder_overlap,
+            tell_already_listed,
+        )
+
+        try:
+            folder = Path(folder).expanduser().resolve()
+        except OSError:
+            return
+        if not folder.is_dir():
+            return
+        overlap = find_folder_overlap(folder, self._collect_root_folders())
+        if overlap.exact:
+            self._navigate_to_folder(folder, open_preview=False)
+            tell_already_listed(self, folder)
+            return
+        if overlap.inside is not None:
+            choice = ask_inside_existing(self, folder, overlap.inside)
+            if choice == "cancel":
+                return
+            if choice == "show":
+                self._navigate_to_folder(folder, open_preview=False)
+                self._persist_workspace()
+                return
+        elif overlap.children:
+            choice = ask_contains_existing(self, folder, overlap.children)
+            if choice == "cancel":
+                return
+            if choice == "replace":
+                for child in overlap.children:
+                    self._remove_folder_from_tree(child)
+        self._add_root_folder(folder, unhide=True, warn_spaces=True)
 
     def _add_root_folder(
         self,
@@ -11134,6 +11418,7 @@ class MainWindow(
             "_blast_params_dialog",
             "_hmmer_params_dialog",
             "_samtools_params_dialog",
+            "_annotation_extract_dialog",
         ):
             dialog = getattr(self, attr, None)
             if dialog is None or dialog is keep:
@@ -11165,6 +11450,7 @@ class MainWindow(
             "_blast_params_dialog",
             "_hmmer_params_dialog",
             "_samtools_params_dialog",
+            "_annotation_extract_dialog",
             "_find_dialog",
             "_manage_references_dialog",
             "_define_database_dialog",
@@ -11561,6 +11847,7 @@ class MainWindow(
             self._sync_blast_params_dialog_from_files(panel_path)
             self._sync_hmmer_params_dialog_from_files(panel_path)
             self._sync_samtools_params_dialog_from_files(panel_path)
+            self._sync_annotation_extract_dialog_from_files(panel_path)
             self._sync_tree_trait_dialog_from_files(panel_path)
             self._sync_primer_check_dialog_from_files(panel_path)
             self._sync_primer_genome_from_files(panel_path)
@@ -14865,6 +15152,24 @@ class MainWindow(
         self._ensure_preview_visible()
         QTimer.singleShot(0, self._ensure_preview_visible)
 
+    def _confirm_msa_saved_for_job(self, paths: list[Path], job_title: str) -> bool:
+        """A tool reads these files from disk: save unsaved alignment edits first."""
+        tabs = self._preview_tabs
+        if tabs is None or not paths:
+            return True
+        keys = set()
+        for p in paths:
+            try:
+                keys.add(str(Path(p).expanduser().resolve()))
+            except (OSError, TypeError):
+                continue
+        for page in tabs.unsaved_pages():
+            if str(page.path) not in keys or not page.has_unsaved_msa_edits():
+                continue
+            if not page.ensure_msa_saved(job_title or "This tool"):
+                return False
+        return True
+
     def _confirm_unsaved_text_for(self, paths: list[Path]) -> bool:
         """Before a file is renamed or moved: Save / Don't Save / Cancel its unsaved edits."""
         tabs = self._preview_tabs
@@ -15077,7 +15382,15 @@ class MainWindow(
         )
         if not ok or not new_name.strip() or new_name.strip() == folder.name:
             return
-        target = folder.parent / new_name.strip()
+        new_name = new_name.strip()
+        if " " in new_name:
+            from repeatviewer.views.create_folder_dialog import ask_about_spaces_in_name
+
+            chosen = ask_about_spaces_in_name(self, new_name, title="Rename folder")
+            if chosen is None or chosen == folder.name:
+                return
+            new_name = chosen
+        target = folder.parent / new_name
         if target.exists():
             QMessageBox.warning(self, "Rename failed", f"Already exists:\n{target}")
             return
@@ -18115,6 +18428,9 @@ class MainWindow(
             )
             return
 
+        if not self._confirm_msa_saved_for_job(list(source_files or []), job_title):
+            return
+
         self._ensure_genome_paths_without_spaces()
         prepared_sources = list(source_files or [])
         if prepared_sources:
@@ -18732,6 +19048,15 @@ class MainWindow(
         elif self._project.genome_file:
             parts.append(self._project.genome_file.name)
         self._set_status_message(" · ".join(parts))
+
+    def _show_keyboard_shortcuts(self) -> None:
+        dialog = getattr(self, "_keyboard_shortcuts_dialog", None)
+        if dialog is None:
+            dialog = KeyboardShortcutsDialog(self)
+            self._keyboard_shortcuts_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _show_about(self) -> None:
         from repeatviewer.widgets.app_icon import app_icon

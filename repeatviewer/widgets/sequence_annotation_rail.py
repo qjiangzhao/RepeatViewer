@@ -5,7 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSettings, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QKeySequence,
+    QPainter,
+    QPalette,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -291,6 +300,36 @@ class TranslationSettingsDialog(QDialog):
 
     def genetic_code_id(self) -> int:
         return normalize_genetic_code_id(self.genetic_code.currentData() or 1)
+
+
+def _rail_tab_keys() -> tuple[tuple[str, str, str], str]:
+    """(Display, Annotation, Find keys), flip key.
+
+    Read from keyboard_shortcuts when it has them; fall back to the same
+    values so the preview never fails to open if that file changes.
+    """
+    try:
+        from repeatviewer.keyboard_shortcuts import RAIL_FLIP_TAB_KEY, RAIL_TAB_KEYS
+
+        return tuple(RAIL_TAB_KEYS), str(RAIL_FLIP_TAB_KEY)  # type: ignore[return-value]
+    except ImportError:
+        import platform
+
+        flip = "Meta+Tab" if platform.system() == "Darwin" else "Ctrl+Tab"
+        return ("Ctrl+1", "Ctrl+2", "Ctrl+3"), flip
+
+
+def _tab_key_hint(index: int) -> str:
+    """'Shortcut: ⌘1' style hint for rail tab tooltips."""
+    tab_keys, flip_key = _rail_tab_keys()
+
+    def _native(spec: str) -> str:
+        return QKeySequence(spec).toString(QKeySequence.SequenceFormat.NativeText)
+
+    text = f"Shortcut: {_native(tab_keys[index])}"
+    if index in (0, 1):
+        text += f" ({_native(flip_key)} switches Display ↔ Annotation)"
+    return text
 
 
 def _section_label(text: str, parent: QWidget | None = None) -> QLabel:
@@ -880,9 +919,12 @@ class SequenceAnnotationRail(QWidget):
         self._tab_group.setExclusive(False)
         self._tab_buttons: list[_RotatedTabButton] = []
         self._tab_tips = (
-            "Display — tracks, colors, and sizes (click again to hide)",
-            "Annotations — detect, edit, and transfer features (click again to hide)",
-            "Find — motif search in the active sequence (click again to hide)",
+            "Display — tracks, colors, and sizes (click again to hide). "
+            + _tab_key_hint(0),
+            "Annotations — detect, edit, and transfer features (click again to hide). "
+            + _tab_key_hint(1),
+            "Find — motif search in the active sequence (click again to hide). "
+            + _tab_key_hint(2),
             "Others — extra options (click again to hide)",
             "Primers: primers on this sequence and PCR (click again to hide)",
         )
@@ -910,6 +952,7 @@ class SequenceAnnotationRail(QWidget):
         root.addWidget(self._divider, 0)
         root.addWidget(self._tab_strip, 0)
         self._restore_rail_ui_state()
+        self._install_tab_shortcuts()
 
     def _expanded_rail_width(self) -> int:
         strip = getattr(self, "_tab_strip", None)
@@ -2448,7 +2491,9 @@ class SequenceAnnotationRail(QWidget):
             self._schedule_annotation_kinds_overflow_sync()
         return super().eventFilter(watched, event)
 
-    def _annotation_kinds_cut_index(self, width: int) -> int:
+    def _annotation_kinds_cut_index(
+        self, width: int, checks: list[QCheckBox] | None = None
+    ) -> int:
         """First type-chip index that does not fit in the max flow height."""
         max_h = _ANNOTATION_KINDS_FLOW_MAX_HEIGHT
         space = 6
@@ -2456,7 +2501,9 @@ class SequenceAnnotationRail(QWidget):
         y = 0
         line_height = 0
         avail = max(40, int(width))
-        for index, check in enumerate(self.annotation_kind_checks.values()):
+        if checks is None:
+            checks = list(self.annotation_kind_checks.values())
+        for index, check in enumerate(checks):
             hint = check.sizeHint()
             next_x = x + hint.width() + space
             if line_height and next_x - space > avail:
@@ -2469,7 +2516,7 @@ class SequenceAnnotationRail(QWidget):
                 return index
             x = next_x
             line_height = max(line_height, hint.height())
-        return len(self.annotation_kind_checks)
+        return len(checks)
 
     def _sync_annotation_kinds_overflow(self) -> None:
         """Hide chips past the max height; expose them via the More menu."""
@@ -2500,11 +2547,20 @@ class SequenceAnnotationRail(QWidget):
         else:
             more_btn.hide()
 
-    def _on_annotation_kinds_more_clicked(self) -> None:
-        overflow = list(getattr(self, "_annotation_kinds_overflow_keys", []) or [])
+    def _on_annotation_kinds_more_clicked(
+        self,
+        _checked: bool = False,
+        *,
+        anchor_button: QPushButton | None = None,
+        keys: list[str] | None = None,
+    ) -> None:
+        if keys is None:
+            keys = getattr(self, "_annotation_kinds_overflow_keys", [])
+        overflow = list(keys or [])
         if not overflow:
             return
-        menu = QMenu(self._annotation_kinds_more_btn)
+        button = anchor_button or self._annotation_kinds_more_btn
+        menu = QMenu(button)
         # Real checkboxes so several types can be ticked/unticked without closing.
         # Shift+click applies the clicked row's new state across the range from the
         # last clicked row (standard list range multi-select).
@@ -2546,11 +2602,7 @@ class SequenceAnnotationRail(QWidget):
             action = QWidgetAction(menu)
             action.setDefaultWidget(row)
             menu.addAction(action)
-        menu.exec(
-            self._annotation_kinds_more_btn.mapToGlobal(
-                QPoint(0, self._annotation_kinds_more_btn.height())
-            )
-        )
+        menu.exec(button.mapToGlobal(QPoint(0, button.height())))
 
     def _sync_displayed_annotations_section_visible(self) -> None:
         """Show Displayed annotations only when at least one type is present."""
@@ -2959,11 +3011,7 @@ class SequenceAnnotationRail(QWidget):
         std_bounds = getattr(self, "show_standard_boundaries", None)
         if std_bounds is not None:
             std_bounds.setVisible(msa_overview)
-        blast_cov_row = getattr(self, "show_blast_coverage_row", None)
-        if blast_cov_row is not None:
-            blast_cov_row.setVisible(msa_overview)
-        elif getattr(self, "show_blast_coverage", None) is not None:
-            self.show_blast_coverage.setVisible(msa_overview)
+        self._sync_blast_coverage_row_visible()
         self._sync_split_views_visibility()
         self.sequence_sort_row.setVisible(overview)
         if overview:
@@ -3081,11 +3129,7 @@ class SequenceAnnotationRail(QWidget):
             std_bounds = getattr(self, "show_standard_boundaries", None)
             if std_bounds is not None:
                 std_bounds.setVisible(self._msa_display_mode)
-            blast_cov_row = getattr(self, "show_blast_coverage_row", None)
-            if blast_cov_row is not None:
-                blast_cov_row.setVisible(self._msa_display_mode)
-            elif getattr(self, "show_blast_coverage", None) is not None:
-                self.show_blast_coverage.setVisible(self._msa_display_mode)
+            self._sync_blast_coverage_row_visible()
             self._sync_split_views_visibility()
             self.set_nucleotide_color_context(
                 "msa" if self._msa_display_mode else "multi"
@@ -3107,6 +3151,75 @@ class SequenceAnnotationRail(QWidget):
         else:
             self.delete_btn.setToolTip("Delete the selected feature.")
             self.restore_btn.setToolTip("Undo the last feature Delete.")
+
+    # -- Keyboard: ⌘1 Display, ⌘2 Annotation, ⌘3 Find, ⌃Tab flips 1 ↔ 2 ------
+
+    def _install_tab_shortcuts(self) -> None:
+        """Tab keys, active while focus is anywhere in this preview."""
+        RAIL_TAB_KEYS, RAIL_FLIP_TAB_KEY = _rail_tab_keys()  # noqa: N806
+
+        owner = self.parentWidget() or self
+        self._tab_shortcuts: list[QShortcut] = []
+        bindings = [
+            (key, (lambda i=index: self._open_tab_from_shortcut(i)))
+            for key, index in zip(
+                RAIL_TAB_KEYS,
+                (self.TAB_DISPLAY, self.TAB_ANNOTATIONS, self.TAB_FIND),
+            )
+        ]
+        bindings.append((RAIL_FLIP_TAB_KEY, self._flip_display_annotation_tab))
+        for key, slot in bindings:
+            shortcut = QShortcut(QKeySequence(key), owner)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(slot)
+            # Nested previews can both claim the key; still act once.
+            shortcut.activatedAmbiguously.connect(slot)
+            self._tab_shortcuts.append(shortcut)
+
+    def _tab_shortcuts_usable(self) -> bool:
+        return self.isVisible() and not self._tab_strip.isHidden()
+
+    def _open_tab_from_shortcut(self, index: int) -> None:
+        """Open ``index`` (never collapses, unlike clicking the open tab)."""
+        if not self._tab_shortcuts_usable():
+            return
+        changed = index != self._active_tab or self._panel_collapsed
+        self.set_current_tab(index)
+        if changed:
+            self.tabChanged.emit(index)
+        if index == self.TAB_FIND:
+            self.find_query.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            self.find_query.selectAll()
+
+    def _flip_display_annotation_tab(self) -> None:
+        if not self._tab_shortcuts_usable():
+            return
+        showing_display = (
+            not self._panel_collapsed and self._active_tab == self.TAB_DISPLAY
+        )
+        self._open_tab_from_shortcut(
+            self.TAB_ANNOTATIONS if showing_display else self.TAB_DISPLAY
+        )
+
+    def set_blast_coverage_available(self, available: bool) -> None:
+        """Offer Show BLAST coverage only when this file has a coverage plot."""
+        available = bool(available)
+        if available == getattr(self, "_blast_coverage_available", False):
+            return
+        self._blast_coverage_available = available
+        self._sync_blast_coverage_row_visible()
+
+    def _sync_blast_coverage_row_visible(self) -> None:
+        show = (
+            bool(getattr(self, "_overview_mode", False))
+            and bool(getattr(self, "_msa_display_mode", False))
+            and bool(getattr(self, "_blast_coverage_available", False))
+        )
+        row = getattr(self, "show_blast_coverage_row", None)
+        if row is not None:
+            row.setVisible(show)
+        elif getattr(self, "show_blast_coverage", None) is not None:
+            self.show_blast_coverage.setVisible(show)
 
     def is_panel_collapsed(self) -> bool:
         return bool(self._panel_collapsed)

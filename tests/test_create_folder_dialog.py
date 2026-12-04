@@ -12,6 +12,7 @@ from pathlib import Path
 from repeatviewer.views.create_folder_dialog import (
     common_prefix_name,
     expand_name_tokens,
+    replace_spaces,
     unique_folder_name,
     validate_folder_name,
 )
@@ -97,3 +98,14 @@ def test_common_prefix_name_declines_weak_prefixes() -> None:
     assert common_prefix_name([Path("alpha.fa"), Path("beta.fa")]) == ""
     assert common_prefix_name([]) == ""
     assert common_prefix_name([Path("only_one.fa")]) == "only_one"
+
+
+def test_spaces_are_allowed_with_a_tip(tmp_path: Path) -> None:
+    ok, message = validate_folder_name(tmp_path, "Test with gap")
+    assert ok
+    assert "spaces" in message
+
+
+def test_replace_spaces_keeps_one_underscore_per_space() -> None:
+    assert replace_spaces("Test with  gap") == "Test_with__gap"
+    assert replace_spaces("no_gap") == "no_gap"

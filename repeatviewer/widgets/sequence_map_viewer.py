@@ -226,6 +226,7 @@ from repeatviewer.widgets.preview_controls import (
     ZOOM_CONTROL_HEIGHT,
     ZOOM_SLIDER_HEIGHT,
     apply_annotation_zoom_slider_style,
+    make_toolbar_icon_button,
     style_compact_button,
     style_compact_spin,
 )
@@ -2849,6 +2850,9 @@ class AnnotationTrackWidget(QWidget):
         menu = QMenu(self)
         menu.setObjectName("AnnotationFeatureMenu")
         delete_action = menu.addAction("Delete")
+        from repeatviewer.keyboard_shortcuts import panel_delete_key, show_shortcut
+
+        show_shortcut(delete_action, panel_delete_key())
         delete_action.triggered.connect(self.deleteRequested.emit)
         copy_action = menu.addAction("Copy sequence")
         copy_action.triggered.connect(self.copySequenceRequested.emit)
@@ -4765,7 +4769,11 @@ class SequenceMapCanvas(QWidget):
         menu.setToolTipsVisible(False)
 
         if feat_idx is not None:
-            menu.addAction("Delete").triggered.connect(
+            from repeatviewer.keyboard_shortcuts import panel_delete_key, show_shortcut
+
+            delete_action = menu.addAction("Delete")
+            show_shortcut(delete_action, panel_delete_key())
+            delete_action.triggered.connect(
                 lambda _checked=False: self.featureActionRequested.emit("delete")
             )
             menu.addAction("Copy sequence").triggered.connect(
@@ -5031,6 +5039,10 @@ class SequenceMapWidget(QWidget):
         self._pos_end.setMaximum(1)
         self._pos_end.setKeyboardTracking(False)
         _configure_position_spin(self._pos_end)
+        self._pos_start.setToolTip(
+            "Position from: 1-based start. Select zooms to this range."
+        )
+        self._pos_end.setToolTip("Position to: 1-based end. Select zooms to this range.")
         self._pos_start.valueChanged.connect(self._on_position_spin_changed)
         self._pos_end.valueChanged.connect(self._on_position_spin_changed)
         self._pos_start.editingFinished.connect(self._on_position_editing_finished)
@@ -5096,13 +5108,14 @@ class SequenceMapWidget(QWidget):
             fit_btn.setFixedHeight(OVERVIEW_SELECT_FIT_HEIGHT)
             style_compact_button(fit_btn)
             fit_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            # Icon-only, same as the multi-sequence Overview toolbar.
+            make_toolbar_icon_button(select_btn, "select", "Select")
+            make_toolbar_icon_button(fit_btn, "fit", "Fit")
 
-            pos_label = QLabel("Position:", toolbar)
             to_label = QLabel("to", toolbar)
             tb.addWidget(zoom_out_btn, 0, Qt.AlignmentFlag.AlignVCenter)
             tb.addWidget(zoom_in_btn, 0, Qt.AlignmentFlag.AlignVCenter)
             tb.addWidget(self._zoom_slider, 0, Qt.AlignmentFlag.AlignVCenter)
-            tb.addWidget(pos_label, 0, Qt.AlignmentFlag.AlignVCenter)
             tb.addWidget(self._pos_start, 0, Qt.AlignmentFlag.AlignVCenter)
             tb.addWidget(to_label, 0, Qt.AlignmentFlag.AlignVCenter)
             tb.addWidget(self._pos_end, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -5123,7 +5136,7 @@ class SequenceMapWidget(QWidget):
                     [zoom_out_btn],
                     [zoom_in_btn],
                     [self._zoom_slider],
-                    [pos_label, self._pos_start, to_label, self._pos_end],
+                    [self._pos_start, to_label, self._pos_end],
                     [select_btn],
                     [fit_btn],
                     [self._sequence_stats_label],

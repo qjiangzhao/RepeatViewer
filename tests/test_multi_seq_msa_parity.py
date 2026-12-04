@@ -21,6 +21,8 @@ from repeatviewer.widgets.preview_controls import (
     AnnotationZoomBar,
     PreviewHeaderBar,
     PreviewZoomBar,
+    TOOLBAR_ICON_BUTTON_WIDTH,
+    toolbar_button_name,
     _OVERVIEW_POSITION_SPIN_WIDTH,
     _OVERVIEW_SELECT_FIT_HEIGHT,
     _ZOOM_BTN_SIDE,
@@ -43,15 +45,15 @@ def test_overview_zoom_bar_matches_single_seq_sizes(qapp: QApplication) -> None:
     from PySide6.QtWidgets import QPushButton
 
     labels = [
-        w.text()
+        toolbar_button_name(w)
         for w in bar._overview_host.findChildren(QPushButton)
-        if w.text() in {"Select", "Fit", "Clean", "Cons"}
+        if toolbar_button_name(w) in {"Select", "Fit", "Clean", "Consensus"}
     ]
-    assert labels == ["Select", "Fit", "Clean", "Cons"]
+    assert labels == ["Select", "Fit", "Clean", "Consensus"]
     heights = [
         w.height()
         for w in bar._overview_host.findChildren(QPushButton)
-        if w.text() in {"Select", "Fit", "Clean", "Cons"}
+        if toolbar_button_name(w) in {"Select", "Fit", "Clean", "Consensus"}
     ]
     assert heights == [_OVERVIEW_SELECT_FIT_HEIGHT] * 4
     bar.close()
@@ -89,10 +91,12 @@ def test_msa_toolbar_matches_rendered_single_sequence_control_sizes(
         single_select = next(
             w
             for w in single._toolbar.findChildren(QPushButton)
-            if w.text() == "Select"
+            if toolbar_button_name(w) == "Select"
         )
         single_fit = next(
-            w for w in single._toolbar.findChildren(QPushButton) if w.text() == "Fit"
+            w
+            for w in single._toolbar.findChildren(QPushButton)
+            if toolbar_button_name(w) == "Fit"
         )
 
         # Shared Select / Fit widths recorded from multi-seq Overview.
@@ -104,14 +108,13 @@ def test_msa_toolbar_matches_rendered_single_sequence_control_sizes(
         assert (
             single_select.width()
             == msa._select_btn.width()
-            == ANNOTATION_SELECT_BUTTON_RENDERED_WIDTH
-            == 64
+            == TOOLBAR_ICON_BUTTON_WIDTH
+            == 26
         )
         assert (
             single_fit.width()
             == msa._fit_btn.width()
-            == ANNOTATION_FIT_BUTTON_RENDERED_WIDTH
-            == 37
+            == TOOLBAR_ICON_BUTTON_WIDTH
         )
 
         assert msa._pos_start.size() == single._pos_start.size()
@@ -170,7 +173,7 @@ def test_overview_mounts_zoom_bar_beside_rail(qapp: QApplication, tmp_path: Path
     select = next(
         w
         for w in bar._overview_host.findChildren(QPushButton)
-        if w.text() == "Select"
+        if toolbar_button_name(w) == "Select"
     )
     assert select.size().height() == _OVERVIEW_SELECT_FIT_HEIGHT
     assert select.size().width() <= 80
@@ -1781,7 +1784,12 @@ def test_type_letter_replaces_msa_selection(
     assert panel._features["s1"][0].start == 9
     # Selection kept so the user can type again.
     assert panel._bars.region_selection() == (3, 5)
+    # Edits wait for Save: the file is unchanged and Save is marked.
+    assert fasta.read_text(encoding="utf-8").count("ACNNNCGTAC") == 0
+    assert panel.has_unsaved_msa_edits() and panel.is_dirty()
+    panel._save_overview_annotations()
     assert fasta.read_text(encoding="utf-8").count("ACNNNCGTAC") == 2
+    assert not panel.has_unsaved_msa_edits()
 
     panel._replace_selected_msa_residues("-")
     qapp.processEvents()

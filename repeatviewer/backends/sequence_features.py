@@ -1041,6 +1041,131 @@ def fasta_record_lengths(path: Path) -> dict[str, int]:
     return lengths
 
 
+def _read_fasta_bytes(path: Path) -> bytes:
+    from repeatviewer.backends.large_fasta import KIND_PLAIN, storage_kind
+
+    p = Path(path)
+    if split_compression(p)[1] or storage_kind(p) != KIND_PLAIN:
+        import gzip
+
+        with gzip.open(p, "rb") as fh:
+            return fh.read()
+    with p.open("rb") as fh:
+        return fh.read()
+
+
+_FASTA_WS = b" \t\r\n"
+_UPPER_TABLE = bytes.maketrans(
+    b"abcdefghijklmnopqrstuvwxyz", b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+
+
+def _fast_fasta_spans(data: bytes) -> list[tuple[str, int, int]] | None:
+    """``[(record_id, body_start, body_end)]`` for raw FASTA bytes.
+
+    Mirrors ``SeqIO.parse(..., "fasta")`` record splitting (a record starts at
+    a line beginning with ``>``; the id is the title's first word). Returns
+    ``None`` when the file needs Biopython's exact text handling (no leading
+    ``>``, old-Mac ``\r`` line ends); callers then fall back to ``SeqIO``.
+    """
+    if not data:
+        return []
+    if not data.startswith(b">"):
+        return None
+    if b"\r" in data and data.count(b"\r") != data.count(b"\r\n"):
+        return None
+    spans: list[tuple[str, int, int]] = []
+    n = len(data)
+    pos = 1  # just after a record's ">"
+    while True:
+        # ``find(b">")`` + a newline check is far faster than ``find(b"\n>")``.
+        nxt = data.find(b">", pos)
+        while nxt > 0 and data[nxt - 1] != 0x0A:
+            nxt = data.find(b">", nxt + 1)
+        if nxt > 0:
+            nxt -= 1  # index of the "\n" before ">"
+        end = n if nxt < 0 else nxt + 1
+        nl = data.find(b"\n", pos, end)
+        if nl < 0:
+            title_end, body_start = end, end
+        else:
+            title_end, body_start = nl, nl + 1
+        title = data[pos:title_end].decode("utf-8", errors="replace").rstrip()
+        parts = title.split(None, 1)
+        spans.append((parts[0] if parts else "", body_start, end))
+        if nxt < 0:
+            break
+        pos = nxt + 2
+    return spans
+
+
+def _fast_fasta_records(path: Path) -> list[tuple[str, bytes]] | None:
+    """``[(record_id, sequence_bytes)]`` parsed like ``SeqIO.parse(..., "fasta")``.
+
+    Works on raw bytes (several times faster than Biopython on large MSAs).
+    Returns ``None`` when Biopython must handle the file (see
+    :func:`_fast_fasta_spans`, or non-ASCII sequence bytes).
+    """
+    data = _read_fasta_bytes(path)
+    spans = _fast_fasta_spans(data)
+    if spans is None:
+        return None
+    out: list[tuple[str, bytes]] = []
+    for rid, start, end in spans:
+        seq = data[start:end].translate(None, _FASTA_WS)
+        if not seq.isascii():
+            return None
+        out.append((rid, seq))
+    return out
+
+
+def _fast_fasta_ids_upper_seqs(path: Path) -> tuple[list[str], list[str]] | None:
+    """Like :func:`_fast_fasta_records` but returns upper-case ``str`` rows."""
+    data = _read_fasta_bytes(path)
+    spans = _fast_fasta_spans(data)
+    if spans is None:
+        return None
+    ids: list[str] = []
+    seqs: list[str] = []
+    for rid, start, end in spans:
+        rid = rid.strip()
+        if not rid:
+            continue
+        seq = data[start:end].translate(_UPPER_TABLE, _FASTA_WS)
+        if not seq.isascii():
+            return None
+        ids.append(rid)
+        seqs.append(seq.decode("ascii"))
+    return ids, seqs
+
+
+def _fast_fasta_lengths(path: Path) -> list[tuple[str, int]] | None:
+    """``[(record_id, sequence_length)]`` without copying sequence bytes."""
+    data = _read_fasta_bytes(path)
+    if not data.isascii():
+        return None
+    spans = _fast_fasta_spans(data)
+    if spans is None:
+        return None
+    out: list[tuple[str, int]] = []
+    ws_bytes = [b"\n"] + [w for w in (b"\r", b" ", b"\t") if w in data]
+    for rid, start, end in spans:
+        ws = sum(data.count(w, start, end) for w in ws_bytes)
+        out.append((rid, end - start - ws))
+    return out
+
+
+_ALIGNED_WIDTH_CACHE: dict[tuple, int | None] = {}
+
+
+def _file_cache_key(resolved: Path) -> tuple | None:
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+
+
 def aligned_fasta_width(path: Path) -> int | None:
     """Return MSA column count when FASTA has ≥2 equal-length records.
 
@@ -1049,6 +1174,29 @@ def aligned_fasta_width(path: Path) -> int | None:
     """
     resolved = Path(path).expanduser().resolve()
     if not resolved.is_file():
+        return None
+    key = _file_cache_key(resolved)
+    if key is not None and key in _ALIGNED_WIDTH_CACHE:
+        return _ALIGNED_WIDTH_CACHE[key]
+    width = _aligned_fasta_width_uncached(resolved)
+    if key is not None:
+        if len(_ALIGNED_WIDTH_CACHE) > 256:
+            _ALIGNED_WIDTH_CACHE.clear()
+        _ALIGNED_WIDTH_CACHE[key] = width
+    return width
+
+
+def _aligned_fasta_width_uncached(resolved: Path) -> int | None:
+    try:
+        fast = _fast_fasta_lengths(resolved)
+    except (OSError, ValueError, MemoryError):
+        fast = None
+    if fast is not None:
+        lengths = [n for rid, n in fast if rid.strip()]
+        if len(lengths) >= 2 and lengths[0] > 0 and all(
+            n == lengths[0] for n in lengths
+        ):
+            return int(lengths[0])
         return None
     count = 0
     length: int | None = None
@@ -1081,6 +1229,22 @@ def is_aligned_fasta(path: Path) -> bool:
     return aligned_fasta_width(path) is not None
 
 
+def _read_fasta_ids_upper_seqs(resolved: Path) -> tuple[list[str], list[str]]:
+    """Record ids (empty ids skipped) and upper-case sequences, in file order."""
+    raw_ids: list[str] = []
+    seqs: list[str] = []
+    fast = _fast_fasta_ids_upper_seqs(resolved)
+    if fast is not None:
+        return fast
+    for record in SeqIO.parse(open_fasta_text(resolved), "fasta"):
+        rid = str(record.id).strip()
+        if not rid:
+            continue
+        raw_ids.append(rid)
+        seqs.append(str(record.seq).upper())
+    return raw_ids, seqs
+
+
 def load_aligned_fasta_rows(path: Path) -> tuple[list[str], list[str]]:
     """Load an aligned FASTA as ``(record_ids, uppercase_sequences)``.
 
@@ -1090,14 +1254,7 @@ def load_aligned_fasta_rows(path: Path) -> tuple[list[str], list[str]]:
     resolved = Path(path).expanduser().resolve()
     if not resolved.is_file():
         raise FileNotFoundError(resolved)
-    raw_ids: list[str] = []
-    seqs: list[str] = []
-    for record in SeqIO.parse(open_fasta_text(resolved), "fasta"):
-        rid = str(record.id).strip()
-        if not rid:
-            continue
-        raw_ids.append(rid)
-        seqs.append(str(record.seq).upper())
+    raw_ids, seqs = _read_fasta_ids_upper_seqs(resolved)
     if len(raw_ids) < 2:
         raise ValueError(f"Need at least two sequences in {resolved.name}")
     lengths = {len(s) for s in seqs}
@@ -1118,14 +1275,7 @@ def load_fasta_rows(path: Path) -> tuple[list[str], list[str]]:
     resolved = Path(path).expanduser().resolve()
     if not resolved.is_file():
         raise FileNotFoundError(resolved)
-    raw_ids: list[str] = []
-    seqs: list[str] = []
-    for record in SeqIO.parse(open_fasta_text(resolved), "fasta"):
-        rid = str(record.id).strip()
-        if not rid:
-            continue
-        raw_ids.append(rid)
-        seqs.append(str(record.seq).upper())
+    raw_ids, seqs = _read_fasta_ids_upper_seqs(resolved)
     if not raw_ids:
         raise ValueError(f"No FASTA sequences found in {resolved.name}")
     return uniquify_record_ids(raw_ids), seqs

@@ -387,7 +387,11 @@ def test_overview_zoom_bar_matches_map_position_toolbar(
     bar.set_overview_mode(True)
     assert not bar.pos_start.isHidden()
     assert bar.name_filter.isHidden()
-    labels = {btn.text() for btn in bar._overview_host.findChildren(QPushButton)}
+    from repeatviewer.widgets.preview_controls import toolbar_button_name
+
+    labels = {
+        toolbar_button_name(btn) for btn in bar._overview_host.findChildren(QPushButton)
+    }
     assert "Select" in labels
     assert "Fit" in labels
     assert "Extract" not in labels
@@ -875,10 +879,14 @@ def test_msa_overview_rename_sequence_writes_fasta(
         return_value=("newName", True),
     ):
         panel._rename_selected_sequence()
+    assert panel.record_ids()[0] == "newName"
+    # MSA rename waits for Save, like other alignment edits.
+    assert ">oldName\n" in path.read_text()
+    assert panel.has_unsaved_msa_edits()
+    panel._save_overview_annotations()
     text = path.read_text()
     assert ">newName\n" in text
     assert ">oldName\n" not in text
-    assert panel.record_ids()[0] == "newName"
     panel.close()
 
 

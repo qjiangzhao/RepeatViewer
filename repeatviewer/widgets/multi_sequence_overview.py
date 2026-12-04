@@ -34,6 +34,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QImage,
     QKeyEvent,
+    QKeySequence,
     QNativeGestureEvent,
     QPageSize,
     QPainter,
@@ -65,6 +66,7 @@ from PySide6.QtWidgets import (
 )
 
 from repeatviewer.backends.annotation_colors import similarity_database_color
+from repeatviewer.widgets.selected_inputs_label import set_fixed_selected_inputs
 from repeatviewer.backends.auto_annotation import AutoAnnotationMode
 from repeatviewer.backends.auto_annotation_settings import (
     load_auto_annotation_settings,
@@ -75,7 +77,8 @@ from repeatviewer.backends.job_cancel import JobCancellation
 from repeatviewer.backends.msa_coordinates import (
     DEFAULT_MSA_DIVERGENCE_THRESHOLD,
     MSA_COLOR_ALL_BACKGROUNDS,
-    column_residue_frequencies,
+    ColumnFrequencyTable,
+    column_residue_frequencies_lazy,
     drop_features_overlapping_region,
     fill_rows_region,
     mask_rows_region,
@@ -102,6 +105,7 @@ from repeatviewer.backends.sequence_features import (
     resolve_features_gff_path,
     resolve_sidecar_path,
     save_annotations_multi,
+    uniquify_record_ids,
     write_aligned_fasta_rows,
     write_fasta_rows,
 )
@@ -664,7 +668,36 @@ def _elide_middle(fm: QFontMetrics, text: str, width: int) -> str:
 # Hover magnifier for sequence names: names drawn below this point size (or
 # cut off with "…") show at a readable size in a small popup under the cursor.
 _NAME_MAGNIFY_BELOW_PT = 11
-_NAME_MAGNIFY_PT = 15
+_NAME_MAGNIFY_PT = 12
+# Longest hover text (ID + FASTA description); longer text ends with "…".
+_NAME_MAGNIFY_MAX_CHARS = 100
+
+
+def _fasta_header_descriptions(path: Path) -> dict[str, str]:
+    """Map (uniquified) record id → FASTA description after the first space.
+
+    Reads header lines only. Ids are uniquified exactly like the row loaders
+    so duplicate headers (``name#2``) still find their own description.
+    """
+    from repeatviewer.backends.large_fasta import open_fasta_text
+
+    raw_ids: list[str] = []
+    descs: list[str] = []
+    try:
+        with open_fasta_text(path) as handle:
+            for line in handle:
+                if not line.startswith(">"):
+                    continue
+                header = line[1:].strip()
+                parts = header.split(None, 1)
+                if not parts:
+                    continue
+                raw_ids.append(parts[0])
+                descs.append(parts[1].strip() if len(parts) > 1 else "")
+    except (OSError, ValueError, EOFError):
+        return {}
+    ids = uniquify_record_ids(raw_ids)
+    return {rid: desc for rid, desc in zip(ids, descs) if desc}
 
 
 class _NameMagnifier(QLabel):
@@ -673,7 +706,9 @@ class _NameMagnifier(QLabel):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(
             parent,
-            Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint,
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowTransparentForInput,
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -703,12 +738,16 @@ class _NameMagnifier(QLabel):
             fg = color.name() if color is not None else ("#f2f2f2" if dark else "#1b1b1b")
             self.setStyleSheet(
                 f"QLabel {{ background-color: {bg}; color: {fg}; "
-                f"border: 1px solid {border}; border-radius: 4px; padding: 3px 8px; }}"
+                f"border: 1px solid {border}; border-radius: 4px; padding: 1px 4px; }}"
             )
             self.setText(text)
-            self.adjustSize()
-        # Keep the popup on the screen holding the anchor.
-        pos = QPoint(anchor.x(), anchor.y() - self.height() // 2)
+            # sizeHint, not adjustSize(): adjustSize caps top-level width at
+            # 2/3 of the screen and would clip long headers.
+            self.resize(self.sizeHint())
+        # Sit right on top of the name (text start aligned with the drawn
+        # label), so the full name reads in place across the gap/tracks.
+        lead = self.contentsMargins().left() + 5  # 1px border + 4px padding
+        pos = QPoint(anchor.x() - lead, anchor.y() - self.height() // 2)
         screen = QGuiApplication.screenAt(anchor)
         if screen is not None:
             area = screen.availableGeometry()
@@ -724,6 +763,25 @@ class _NameMagnifier(QLabel):
     def hide_name(self) -> None:
         if self.isVisible():
             self.hide()
+
+
+def _overview_panel_of(widget):
+    """The MultiSequenceOverviewPanel that holds ``widget``, if any."""
+    node = widget
+    while node is not None:
+        if isinstance(node, MultiSequenceOverviewPanel):
+            return node
+        node = node.parentWidget()
+    return None
+
+
+def _handled_by_overview_panel(widget, event) -> bool:
+    """Copy / Extract / Rename keys shared by every part of the overview."""
+    panel = _overview_panel_of(widget)
+    if panel is None or not panel.handle_shortcut_key(event):
+        return False
+    event.accept()
+    return True
 
 
 class _NamesColumn(QWidget):
@@ -762,6 +820,8 @@ class _NamesColumn(QWidget):
         # Readable-size popup for names that are drawn too small / cut off.
         self._magnifier: _NameMagnifier | None = None
         self._magnified_row = -1
+        # FASTA header text after the ID, shown in the hover label.
+        self._descriptions: dict[str, str] = {}
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
@@ -778,6 +838,11 @@ class _NamesColumn(QWidget):
 
     def label_point_size(self) -> int:
         return int(self._label_point_size)
+
+    def set_descriptions(self, descriptions: dict[str, str] | None) -> None:
+        """FASTA descriptions by record id (hover label shows ``ID description``)."""
+        self._descriptions = dict(descriptions or {})
+        self._hide_magnifier()
 
     def set_rows(
         self,
@@ -926,7 +991,9 @@ class _NamesColumn(QWidget):
         if row < 0:
             self._hide_magnifier()
             return
-        full = f"{row + 1}. {self._record_ids[row]}"
+        rid = self._record_ids[row]
+        full = f"{row + 1}. {rid}"
+        description = self._descriptions.get(rid, "")
         small = int(self._label_point_size) < _NAME_MAGNIFY_BELOW_PT
         elided = False
         if not small:
@@ -934,19 +1001,22 @@ class _NamesColumn(QWidget):
             avail = max(0, self.width() - 2 * _NAME_PAD)
             labels = self._ensure_elided_labels(fm, avail)
             elided = row < len(labels) and labels[row] != full
-        if not (small or elided):
+        if not (small or elided or description):
             self._hide_magnifier()
             return
+        text = f"{full} {description}" if description else full
+        if len(text) > _NAME_MAGNIFY_MAX_CHARS:
+            text = text[: _NAME_MAGNIFY_MAX_CHARS - 1].rstrip() + "…"
         if self._magnifier is None:
             self._magnifier = _NameMagnifier(self)
         emphasize = self._standard_row is not None and row == self._standard_row
         point = max(_NAME_MAGNIFY_PT, int(self._label_point_size))
         top = self._row_tops[row]
         center_y = int(top + self._row_heights[row] / 2)
-        anchor = self.mapToGlobal(QPoint(int(pos.x()) + 16, center_y))
+        anchor = self.mapToGlobal(QPoint(_NAME_PAD, center_y))
         self._magnified_row = row
         self._magnifier.show_name(
-            full,
+            text,
             point,
             anchor,
             dark=_is_dark(self),
@@ -1048,6 +1118,8 @@ class _NamesColumn(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         from PySide6.QtGui import QKeySequence
 
+        if _handled_by_overview_panel(self, event):
+            return
         if event.matches(QKeySequence.StandardKey.SelectAll) or (
             event.key() == Qt.Key.Key_A
             and event.modifiers()
@@ -1600,6 +1672,11 @@ class _BarsCanvas(QWidget):
         Zooming in samples columns not seen at Fit; computing them ahead of
         time keeps zoom steps to array lookups.
         """
+        # Overview fills are now computed per paint with NumPy for just the
+        # sampled columns (see ``_msa_fill_argb_cols``), so there is nothing
+        # to pre-warm. Pre-warming every row also kept ~5 bytes per cell
+        # (gigabytes for 1,000 x 470k MSAs) and the CPU busy for minutes.
+        return
         if not self._msa_mode or not self._msa_seqs:
             return
         if self._zooming:
@@ -2514,7 +2591,8 @@ class _BarsCanvas(QWidget):
             self._msa_col_freqs = []
             return
         try:
-            self._msa_col_freqs = column_residue_frequencies(self._msa_seqs)
+            # NumPy counts; per-column dicts are built only when read.
+            self._msa_col_freqs = column_residue_frequencies_lazy(self._msa_seqs)
         except ValueError:
             self._msa_col_freqs = [{} for _ in range(len(self._msa_seqs[0]))]
 
@@ -2726,6 +2804,181 @@ class _BarsCanvas(QWidget):
                 return pair[0]
             return _msa_plain_bar_color(self)
         return _msa_plain_bar_color(self)
+
+    def _msa_fill_luts(self) -> dict:
+        """Per-byte ARGB lookup tables mirroring ``_msa_overview_fill_color``."""
+        key = (
+            id(self._msa_qcolors),
+            id(self._msa_default_qcolors),
+            id(self._msa_black_qcolors),
+            _msa_plain_bar_color(self).rgba(),
+        )
+        cached = self.__dict__.get("_msa_fill_lut_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        plain = int(key[3])
+
+        def _bg(*pairs) -> int:
+            for pair in pairs:
+                if pair:
+                    return int(pair[0].rgba())
+            return plain
+
+        q = np.empty(256, dtype=np.uint32)
+        def_q = np.empty(256, dtype=np.uint32)
+        blk_q = np.empty(256, dtype=np.uint32)
+        nx = np.empty(256, dtype=np.uint32)
+        is_nx = np.zeros(256, dtype=bool)
+        upper = np.arange(256, dtype=np.uint8)
+        qc = self._msa_qcolors
+        dq = self._msa_default_qcolors
+        bq = self._msa_black_qcolors
+        for b in range(256):
+            ch = chr(b)
+            up = ch.upper() if b < 128 else ch
+            if b < 128:
+                upper[b] = ord(up)
+            q[b] = _bg(qc.get(ch))
+            def_q[b] = _bg(dq.get(ch) or qc.get(ch))
+            blk_q[b] = _bg(bq.get(ch) or qc.get(ch))
+            nx[b] = _bg(dq.get(up) or bq.get(up) or qc.get(ch))
+            is_nx[b] = up in {"N", "X"}
+        luts = {
+            "q": q,
+            "def_q": def_q,
+            "blk_q": blk_q,
+            "nx": nx,
+            "is_nx": is_nx,
+            "upper": upper,
+            "plain": np.uint32(plain),
+        }
+        self.__dict__["_msa_fill_lut_cache"] = (key, luts)
+        return luts
+
+    @staticmethod
+    def _msa_row_bytes_at(seq: str, cols: np.ndarray) -> np.ndarray | None:
+        """ASCII codes of ``seq`` at ``cols`` (``-`` past the end); ``None`` if not ASCII."""
+        try:
+            raw = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+        except UnicodeEncodeError:
+            return None
+        n = raw.size
+        if n and cols.size and int(cols.max()) < n and int(cols.min()) >= 0:
+            return raw[cols]
+        out = np.full(cols.shape, ord("-"), dtype=np.uint8)
+        ok = (cols >= 0) & (cols < n)
+        out[ok] = raw[cols[ok]]
+        return out
+
+    def _msa_fill_argb_cols(
+        self, row: int, cols: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Overview fill ARGB (0 = no fill) and gap mask for ``row`` at ``cols``.
+
+        Vectorised equivalent of calling ``_msa_overview_fill_color`` per
+        column; falls back to that per-cell path for non-ASCII rows.
+        """
+        from repeatviewer.backends.msa_coordinates import (
+            MSA_COLOR_BG_WHEN_CONSERVED,
+            MSA_COLOR_DIFF_FROM_SELECTED,
+            MSA_COLOR_LETTERS_ONLY,
+            MSA_COLOR_NO_BG_WHEN_CONSERVED,
+        )
+
+        cols = np.asarray(cols, dtype=np.int64)
+        seq = self._msa_seqs[row] if 0 <= row < len(self._msa_seqs) else ""
+        c = self._msa_row_bytes_at(seq, cols)
+        freqs = self._msa_col_freqs
+        if c is None or (
+            len(freqs) and not isinstance(freqs, ColumnFrequencyTable)
+        ):
+            return self._msa_fill_argb_cols_slow(row, cols)
+        gap = (c == ord("-")) | (c == ord("."))
+        luts = self._msa_fill_luts()
+        plain = luts["plain"]
+        thr = normalize_msa_divergence_threshold(self._msa_divergence_threshold)
+
+        def _freq_at(sel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """(frequency of the cell's letter, column has a freq entry)."""
+            sub = cols[sel]
+            in_range = (sub >= 0) & (sub < len(freqs))
+            f = np.zeros(sub.shape, dtype=np.float64)
+            if len(freqs) and in_range.any():
+                slots = freqs.slot_by_byte()[c[sel][in_range]]
+                f[in_range] = freqs.frequencies_at(slots, sub[in_range])
+            return f, in_range
+
+        out = np.zeros(cols.shape, dtype=np.uint32)
+        letters = ~gap
+        if self._msa_color_mode != MSA_COLOR_DIFF_FROM_SELECTED:
+            mode = normalize_msa_color_mode(self._msa_color_mode)
+            if mode == MSA_COLOR_LETTERS_ONLY:
+                out[letters] = plain
+            elif mode in (MSA_COLOR_NO_BG_WHEN_CONSERVED, MSA_COLOR_BG_WHEN_CONSERVED):
+                f, in_range = _freq_at(letters)
+                conserved = in_range & (f >= thr)
+                fill = ~conserved if mode == MSA_COLOR_NO_BG_WHEN_CONSERVED else conserved
+                cl = c[letters]
+                out[letters] = np.where(fill, luts["q"][cl], plain)
+            else:
+                out[letters] = luts["q"][c[letters]]
+            return out, gap
+
+        std = self._msa_standard_row()
+        is_ref = std is not None and int(row) == int(std)
+        if std is not None:
+            ref_seq = self._msa_seqs[std]
+            ref = self._msa_row_bytes_at(ref_seq, cols)
+            if ref is None:
+                return self._msa_fill_argb_cols_slow(row, cols)
+            ref_ok = (cols >= 0) & (cols < len(ref_seq))
+        else:
+            ref = np.full(cols.shape, ord("-"), dtype=np.uint8)
+            ref_ok = np.zeros(cols.shape, dtype=bool)
+        ref_gap = (ref == ord("-")) | (ref == ord("."))
+        # Gaps: accent fill where the reference has a residue.
+        if not is_ref:
+            gap_fill = gap & ref_ok & ~ref_gap
+            if gap_fill.any():
+                out[gap_fill] = np.uint32(_msa_gap_diff_color(self).rgba())
+        nx_cells = letters & luts["is_nx"][c]
+        out[nx_cells] = luts["nx"][c[nx_cells]]
+        rest = letters & ~nx_cells
+        if is_ref:
+            out[rest] = luts["blk_q"][c[rest]]
+            return out, gap
+        upper = luts["upper"]
+        differs = rest & ref_ok & (ref_gap | (upper[c] != upper[ref]))
+        out[rest & ~differs] = plain
+        if differs.any():
+            # Paint pair treats a missing column entry as frequency 0.0.
+            f, _in_range = _freq_at(differs)
+            conserved = f >= thr
+            cd = c[differs]
+            out[differs] = np.where(
+                conserved, luts["def_q"][cd], luts["blk_q"][cd]
+            )
+        return out, gap
+
+    def _msa_fill_argb_cols_slow(
+        self, row: int, cols: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-cell reference path for ``_msa_fill_argb_cols``."""
+        seq = self._msa_seqs[row] if 0 <= row < len(self._msa_seqs) else ""
+        seq_len = len(seq)
+        out = np.zeros(cols.shape, dtype=np.uint32)
+        gap = np.ones(cols.shape, dtype=bool)
+        memo: dict[int, tuple[int, bool]] = {}
+        for i, col in enumerate(cols.tolist()):
+            hit = memo.get(col)
+            if hit is None:
+                ch = seq[col] if 0 <= col < seq_len else "-"
+                color = self._msa_overview_fill_color(col, ch, row=row)
+                hit = (0 if color is None else int(color.rgba()), ch in "-.")
+                memo[col] = hit
+            out[i] = hit[0]
+            gap[i] = hit[1]
+        return out, gap
 
     def _msa_fill_cache_identity(self) -> tuple:
         """Everything ``_msa_overview_fill_color`` depends on except (row, col)."""
@@ -4233,6 +4486,8 @@ class _BarsCanvas(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         from PySide6.QtGui import QKeySequence
 
+        if _handled_by_overview_panel(self, event):
+            return
         if event.key() == Qt.Key.Key_Escape:
             cleared = False
             if self._region_sel is not None:
@@ -4681,7 +4936,6 @@ class _BarsCanvas(QWidget):
             return
         painter.setPen(Qt.PenStyle.NoPen)
         gap_line = QColor("#e0e0e0") if _is_dark(self) else QColor("#000000")
-        fill_key = self._msa_fill_cache_identity()
         bar_pad = float(self._bar_pad)
         inv_ppb = 1.0 / ppb
         width = px_right - px_left
@@ -4695,21 +4949,12 @@ class _BarsCanvas(QWidget):
         for index in self._rows_in_y_range(float(clip.top()), float(clip.bottom()) + 1.0):
             rid = self._record_ids[index]
             top = self._row_tops[index]
-            seq = self._msa_seqs[index] if index < len(self._msa_seqs) else ""
-            seq_len = len(seq)
-            argb, gap = self._msa_fill_row_cache(index, fill_key)
-            sampled = argb[cols]
-            missing = np.unique(cols[valid & (sampled == _FILL_UNSET)])
-            if missing.size:
-                for col in missing.tolist():
-                    ch = seq[col] if col < seq_len else "-"
-                    color = self._msa_overview_fill_color(col, ch, row=index)
-                    argb[col] = 0 if color is None else int(color.rgba())
-                sampled = argb[cols]
+            # Colours for just the sampled columns (NumPy, no per-cell Python).
+            sampled, gap_sampled = self._msa_fill_argb_cols(index, cols)
             fill_row = np.where(valid, sampled, 0).astype(np.uint32)
             # Unfilled gap columns: thin line through the residue band.
             gap_row = np.where(
-                valid & gap[cols] & (fill_row == 0), gap_argb, 0
+                valid & gap_sampled & (fill_row == 0), gap_argb, 0
             ).astype(np.uint32)
             y = float(top)
             y_mid = y + float(residue_h) * 0.5
@@ -4772,7 +5017,9 @@ class _BarsCanvas(QWidget):
         )
         # Overview: Column distance insets. Letter mode: square→wide fill.
         _bg_margin = max(0.0, float(self._column_distance) * 0.5)
-        fill_key = None if show_letters else self._msa_fill_cache_identity()
+        overview_cols = (
+            None if show_letters else np.arange(c0, max(c0, c1), dtype=np.int64)
+        )
         painter.setPen(Qt.PenStyle.NoPen)
         for index in self._rows_in_y_range(float(clip.top()), float(clip.bottom()) + 1.0):
             rid = self._record_ids[index]
@@ -4781,8 +5028,8 @@ class _BarsCanvas(QWidget):
             seq = self._msa_seqs[index] if index < len(self._msa_seqs) else ""
             row_argb = (
                 None
-                if fill_key is None
-                else self._msa_fill_row_cache(index, fill_key)[0]
+                if overview_cols is None
+                else self._msa_fill_argb_cols(index, overview_cols)[0]
             )
             y = top
             # Feature tracks change the painter font; restore the residue font
@@ -4809,7 +5056,7 @@ class _BarsCanvas(QWidget):
                     # Overview blocks: cached fill only (letters not drawn).
                     fill_bg = False
                     paint_pair = None
-                    fill_argb = self._cached_fill_argb(row_argb, j, ch, index)
+                    fill_argb = int(row_argb[j - c0])
                     overview_fill = (
                         QColor.fromRgba(fill_argb) if fill_argb else None
                     )
@@ -4819,9 +5066,7 @@ class _BarsCanvas(QWidget):
                     is_gap = ch in "-."
                     while run_end < c1:
                         nxt = seq[run_end] if run_end < len(seq) else "-"
-                        nxt_argb = self._cached_fill_argb(
-                            row_argb, run_end, nxt, index
-                        )
+                        nxt_argb = int(row_argb[run_end - c0])
                         if nxt_argb != fill_argb:
                             break
                         if not fill_argb and is_gap != (nxt in "-."):
@@ -5715,6 +5960,8 @@ class _ScaleRuler(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         from PySide6.QtGui import QKeySequence
 
+        if _handled_by_overview_panel(self, event):
+            return
         bars = self._bars_canvas()
         # Same Shift+Left / Shift+Right cycle as feature / MSA column selection.
         if event.modifiers() & Qt.KeyboardModifier.ShiftModifier and event.key() in (
@@ -6008,7 +6255,7 @@ def confirm_delete_sequences(
     box.setIcon(QMessageBox.Icon.Warning)
     box.setWindowTitle("Delete sequences")
     box.setText(f"Delete {count} sequence{plural} from {Path(path).name}?")
-    info = f"The file is changed on disk. {undo} undoes it while this tab is open."
+    info = f"{undo} undoes it. The file changes only when you click Save."
     if tree is not None:
         info += (
             f"\n\nThe tree {tree.name} was built from this alignment. Show in alignment "
@@ -6020,6 +6267,39 @@ def confirm_delete_sequences(
     box.setDefaultButton(cancel)
     box.exec()
     return box.clickedButton() is delete
+
+
+def ask_extract_gaps(parent: QWidget, title: str, gapped: int, total: int) -> str | None:
+    """Gaps in an MSA extract: "strip" (Remove Gaps), "keep" (Keep Gaps) or None (Cancel)."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(title)
+    if total <= 1:
+        box.setText("This sequence has alignment gaps (-). Remove them?")
+    elif gapped >= total:
+        box.setText(f"All {total} sequences have alignment gaps (-). Remove them?")
+    else:
+        box.setText(f"{gapped} of {total} sequences have alignment gaps (-). Remove them?")
+    box.setInformativeText(
+        "BLAST, primer design, dotplots and most other tools need plain sequence. "
+        "Keep Gaps only if you want the aligned rows, for example for another MSA."
+    )
+    strip = box.addButton("Remove Gaps", QMessageBox.ButtonRole.AcceptRole)
+    keep = box.addButton("Keep Gaps", QMessageBox.ButtonRole.ActionRole)
+    cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(strip)
+    box.setEscapeButton(cancel)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is strip:
+        return "strip"
+    if clicked is keep:
+        return "keep"
+    return None
+
+
+def _has_alignment_gap(seq: str) -> bool:
+    return "-" in seq or "." in seq
 
 
 class MultiSequenceOverviewPanel(QWidget):
@@ -6687,6 +6967,8 @@ class MultiSequenceOverviewPanel(QWidget):
         self._safe_disconnect(bar.consensus_requested, self._open_consensus_dialog)
         self._safe_disconnect(bar.coverage_requested, self._run_msa_blast_coverage)
         self._safe_disconnect(bar.annotations_toggled, self._on_annotations_toggled)
+        if hasattr(bar, "save_requested"):
+            self._safe_disconnect(bar.save_requested, self._save_overview_annotations)
         self._safe_disconnect(bar.extract_requested, self._extract_selected)
         self._safe_disconnect(bar.filter_text_changed, self._on_name_filter_edited)
         self._safe_disconnect(bar.filter_return_pressed, self._on_name_filter_next)
@@ -6764,6 +7046,9 @@ class MultiSequenceOverviewPanel(QWidget):
         bar.coverage_requested.connect(self._run_msa_blast_coverage)
         bar.annotations_toggled.connect(self._on_annotations_toggled)
         bar.set_annotations_shown(not getattr(self, "_annotations_hidden", False))
+        if hasattr(bar, "save_requested"):
+            bar.save_requested.connect(self._save_overview_annotations)
+        self._sync_save_marker()
         bar.extract_requested.connect(self._extract_selected)
         bar.filter_text_changed.connect(self._on_name_filter_edited)
         bar.filter_return_pressed.connect(self._on_name_filter_next)
@@ -7165,6 +7450,12 @@ class MultiSequenceOverviewPanel(QWidget):
             pass
 
     def _sync_coverage_shim(self) -> None:
+        rail = getattr(self, "_rail", None)
+        if rail is not None and hasattr(rail, "set_blast_coverage_available"):
+            # Display → Show BLAST coverage only when there is a plot to show.
+            rail.set_blast_coverage_available(
+                bool(self._coverage_profile.coverage())
+            )
         h = int(self._coverage_profile.track_height())
         self._coverage_shim.set_track_height(h)
         self._coverage_shim.set_peak(self._coverage_profile.viewport_peak())
@@ -8036,6 +8327,8 @@ class MultiSequenceOverviewPanel(QWidget):
         target_ids = list(record_ids or self._selected_record_ids())
         if not target_ids:
             return
+        if not self.ensure_msa_saved(title):
+            return
         # Refuse to start while MainWindow is already running BLAST / TE-Aid / etc.
         main = self._main_window_for_job_progress()
         if main is not None and hasattr(main, "_any_background_job_running"):
@@ -8277,6 +8570,11 @@ class MultiSequenceOverviewPanel(QWidget):
         self._update_scale()
 
     def _persist_overview_features(self) -> Path | None:
+        if self.has_unsaved_msa_edits():
+            # The FASTA on disk is older: keep annotations with it until Save.
+            self.__dict__["_annotations_deferred"] = True
+            self._annotations_dirty = True
+            return None
         try:
             _json, gff_path = save_annotations_multi(
                 self._path,
@@ -8287,6 +8585,9 @@ class MultiSequenceOverviewPanel(QWidget):
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
             return None
+        if self.__dict__.pop("_annotations_deferred", False):
+            # Undo went back to the saved alignment: the held annotations are written now.
+            self._annotations_dirty = False
         if gff_path is not None:
             self.annotationsSaved.emit(gff_path)
         return gff_path
@@ -8384,12 +8685,6 @@ class MultiSequenceOverviewPanel(QWidget):
                 )
             new_features[rid] = feats
 
-        try:
-            write_aligned_fasta_rows(self._path, self._record_ids, new_seqs)
-        except (OSError, ValueError) as exc:
-            self._feature_undo_stack.pop()
-            QMessageBox.critical(self, "Edit", str(exc))
-            return
 
         self._features = new_features
         self._lengths = {rid: width for rid in self._record_ids}
@@ -8413,6 +8708,7 @@ class MultiSequenceOverviewPanel(QWidget):
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         scope = (
             f"{len(rows)} sequence(s)"
@@ -8422,7 +8718,7 @@ class MultiSequenceOverviewPanel(QWidget):
         label = "gaps" if ch == "-" else f"'{ch}'"
         self.statusMessage.emit(
             f"Replaced columns {start}–{end} with {label} on {scope}. "
-            "Ctrl+Z to undo."
+            "Not saved yet · Ctrl+Z to undo."
         )
 
     def _delete_selected_features(self) -> None:
@@ -8584,12 +8880,6 @@ class MultiSequenceOverviewPanel(QWidget):
                     "Cannot delete every sequence. Leave at least one.",
                 )
                 return
-            try:
-                write_aligned_fasta_rows(self._path, new_ids, new_seqs)
-            except (OSError, ValueError) as exc:
-                self._feature_undo_stack.pop()
-                QMessageBox.critical(self, title, str(exc))
-                return
             self._record_ids = new_ids
             self._features = new_features
             self._lengths = {rid: new_width for rid in new_ids}
@@ -8608,10 +8898,11 @@ class MultiSequenceOverviewPanel(QWidget):
             self._sync_names_column()
             self._update_scale()
             self._sync_header_position_spins()
+            self._note_msa_rows_edited()
             self._persist_overview_features()
             self.statusMessage.emit(
                 f"Removed {len(row_set)} sequence(s) · "
-                f"{len(new_ids)} remain. Ctrl+Z to undo."
+                f"{len(new_ids)} remain. Not saved yet · Ctrl+Z to undo."
             )
             return
 
@@ -8635,12 +8926,6 @@ class MultiSequenceOverviewPanel(QWidget):
                     feats, 1, width, sequence=seq
                 )
             new_features[rid] = feats
-        try:
-            write_aligned_fasta_rows(self._path, self._record_ids, new_seqs)
-        except (OSError, ValueError) as exc:
-            self._feature_undo_stack.pop()
-            QMessageBox.critical(self, title, str(exc))
-            return
         self._features = new_features
         keep_ppb = self._bars.pixels_per_base()
         keep_sel = list(row_set)
@@ -8655,9 +8940,10 @@ class MultiSequenceOverviewPanel(QWidget):
         self._bars.set_region_selection(None)
         self._sync_names_column()
         self._update_scale()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         self.statusMessage.emit(
-            f"Filled {len(row_set)} sequence(s) with gaps. Ctrl+Z to undo."
+            f"Filled {len(row_set)} sequence(s) with gaps. Not saved yet · Ctrl+Z to undo."
         )
 
     def _delete_selected_msa_edit(self, *, hard_delete: bool) -> None:
@@ -8753,12 +9039,6 @@ class MultiSequenceOverviewPanel(QWidget):
                 "Cannot delete the entire alignment. Leave at least one column.",
             )
             return
-        try:
-            write_aligned_fasta_rows(self._path, self._record_ids, new_seqs)
-        except (OSError, ValueError) as exc:
-            self._feature_undo_stack.pop()
-            QMessageBox.critical(self, title, str(exc))
-            return
 
         self._features = new_features
         self._lengths = {rid: new_width for rid in self._record_ids}
@@ -8777,6 +9057,7 @@ class MultiSequenceOverviewPanel(QWidget):
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         if hard_delete:
             scope = (
@@ -8786,7 +9067,7 @@ class MultiSequenceOverviewPanel(QWidget):
             )
             self.statusMessage.emit(
                 f"Removed columns {start}–{end} from {scope} · "
-                f"{new_width} columns remain. Ctrl+Z to undo."
+                f"{new_width} columns remain. Not saved yet · Ctrl+Z to undo."
             )
         else:
             scope = (
@@ -8796,7 +9077,7 @@ class MultiSequenceOverviewPanel(QWidget):
             )
             self.statusMessage.emit(
                 f"Filled columns {start}–{end} with gaps on {scope}. "
-                "Ctrl+Z to undo."
+                "Not saved yet · Ctrl+Z to undo."
             )
 
     def _restore_features(self, quiet: bool = False) -> None:
@@ -8832,11 +9113,6 @@ class MultiSequenceOverviewPanel(QWidget):
                 if snap.lengths is not None
                 else {rid: new_width for rid in new_ids}
             )
-            try:
-                write_aligned_fasta_rows(self._path, new_ids, new_seqs)
-            except (OSError, ValueError) as exc:
-                QMessageBox.critical(self, "Restore", str(exc))
-                return
             keep_ppb = self._bars.pixels_per_base()
             self._bars.set_msa_data(
                 new_ids,
@@ -8854,10 +9130,12 @@ class MultiSequenceOverviewPanel(QWidget):
             self._sync_names_column()
             self._update_scale()
             self._sync_header_position_spins()
+            self._note_msa_rows_edited()
             self._persist_overview_features()
-            self.statusMessage.emit("Restored previous MSA and features.")
+            self.statusMessage.emit("Restored previous MSA and features. Not saved yet.")
             return
         self._refresh_features_after_edit()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         self.statusMessage.emit("Restored previous feature state.")
 
@@ -9015,8 +9293,72 @@ class MultiSequenceOverviewPanel(QWidget):
         )
 
     def is_dirty(self) -> bool:
-        """True when feature detection / similarity results are not yet saved."""
-        return bool(self._annotations_dirty)
+        """True when annotation results or alignment edits are not yet saved."""
+        return bool(self._annotations_dirty) or self.has_unsaved_msa_edits()
+
+    # -- alignment edits wait for Save ---------------------------------------
+    def has_unsaved_msa_edits(self) -> bool:
+        """MSA residues / rows / names edited here but not written to the FASTA."""
+        return bool(self.__dict__.get("_msa_rows_dirty", False))
+
+    def _current_msa_rows(self) -> dict[str, str]:
+        return dict(zip(self._record_ids, self._bars.msa_sequences()))
+
+    def _remember_msa_saved_state(self) -> None:
+        """The FASTA on disk now matches what is shown (after load or Save)."""
+        self._msa_saved_rows = (
+            self._current_msa_rows() if self._bars.is_msa_mode() else None
+        )
+        self.__dict__["_msa_rows_dirty"] = False
+        self._sync_save_marker()
+
+    def _note_msa_rows_edited(self) -> None:
+        """After an edit or undo: unsaved unless the rows match the saved file."""
+        saved = self.__dict__.get("_msa_saved_rows")
+        dirty = (
+            saved is not None
+            and self._bars.is_msa_mode()
+            and self._current_msa_rows() != saved
+        )
+        self.__dict__["_msa_rows_dirty"] = bool(dirty)
+        self._sync_save_marker()
+
+    def _write_msa_rows(self) -> bool:
+        """Write the edited alignment to its FASTA. False (with a message) on error."""
+        try:
+            write_aligned_fasta_rows(
+                self._path, list(self._record_ids), list(self._bars.msa_sequences())
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self, "Save", f"Could not save the alignment:\n{exc}"
+            )
+            return False
+        self._fasta_seq_cache = None
+        self._remember_msa_saved_state()
+        return True
+
+    def ensure_msa_saved(self, action: str) -> bool:
+        """Before a tool reads the FASTA from disk: Save and Continue / Cancel."""
+        if not self.has_unsaved_msa_edits():
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(action)
+        box.setText(f'Save your alignment edits to "{self._path.name}" first?')
+        box.setInformativeText(
+            f"{action} reads the file from disk, which does not have your "
+            "latest edits yet."
+        )
+        save = box.addButton("Save and Continue", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is not save:
+            return False
+        self._save_overview_annotations()
+        return not self.has_unsaved_msa_edits()
 
     # Every write of the flag also refreshes "Save •" on the rail.
     @property
@@ -9033,28 +9375,49 @@ class MultiSequenceOverviewPanel(QWidget):
 
     def discard_annotation_changes(self) -> None:
         """Don't Save at the leave-file prompt; the file reloads from JSON next time."""
+        if self.has_unsaved_msa_edits():
+            # Back to the alignment on disk.
+            self.load_path(self._path, msa_mode=True)
         self._annotations_dirty = False
 
     def _sync_save_marker(self) -> None:
         rail = self.__dict__.get("_rail")
         button = getattr(rail, "save_btn", None) if rail is not None else None
-        if button is None:
+        bar = self.__dict__.get("_header_zoom_bar")
+        if button is None and bar is None:
             return
         try:
             dirty = self.is_dirty()
-            button.setText("Save \u2022" if dirty else "Save")
-            button.setToolTip(
-                "Unsaved annotation changes. Save writes them to the "
-                ".seqmap_RV.json next to the FASTA."
-                if dirty
-                else "Save annotations to the .seqmap_RV.json next to the FASTA."
-            )
+            if self.has_unsaved_msa_edits():
+                tip = (
+                    "Unsaved alignment edits. Save writes the alignment to "
+                    f"{self._path.name} and its annotations to the .seqmap_RV.json."
+                )
+            elif dirty:
+                tip = (
+                    "Unsaved annotation changes. Save writes them to the "
+                    ".seqmap_RV.json next to the FASTA."
+                )
+            else:
+                tip = "Save annotations to the .seqmap_RV.json next to the FASTA."
+            if button is not None:
+                button.setText("Save \u2022" if dirty else "Save")
+                button.setToolTip(tip)
+            # Save icon on the Overview toolbar (dot = unsaved).
+            set_state = getattr(bar, "set_save_state", None)
+            if callable(set_state) and getattr(bar, "_bound_overview", None) is self:
+                set_state(dirty, tip)
         except RuntimeError:
             return
 
     def _save_overview_annotations(self) -> None:
         if not self._record_ids:
             return
+        saved_msa = False
+        if self.has_unsaved_msa_edits():
+            if not self._write_msa_rows():
+                return
+            saved_msa = True
         try:
             json_path, _gff = save_annotations_multi(
                 self._path,
@@ -9065,8 +9428,18 @@ class MultiSequenceOverviewPanel(QWidget):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Save annotations", str(exc))
             return
+        self.__dict__.pop("_annotations_deferred", None)
         self._annotations_dirty = False
         count = sum(len(v) for v in self._features.values())
+        if saved_msa:
+            self.statusMessage.emit(
+                f"Saved the alignment to {self._path.name} and {count:,} "
+                "annotation(s)."
+            )
+            self.annotationsSaved.emit(self._path)
+            if _gff is not None:
+                self.annotationsSaved.emit(_gff)
+            return
         noun = "annotation" if count == 1 else "annotations"
         if _gff is not None:
             self.statusMessage.emit(
@@ -9098,6 +9471,9 @@ class MultiSequenceOverviewPanel(QWidget):
         else:
             self.clear_blast_coverage(delete_file=False)
         self._path = new_path
+        self._msa_saved_rows = None
+        self.__dict__["_msa_rows_dirty"] = False
+        self.__dict__.pop("_annotations_deferred", None)
         self.clear_find_hits()  # hits belong to the previous file
         self._fasta_seq_cache = None
         use_msa = bool(msa_mode) if msa_mode is not None else is_aligned_fasta(self._path)
@@ -9167,6 +9543,7 @@ class MultiSequenceOverviewPanel(QWidget):
         self._bars.sort_rows(self._rail.sequence_sort_mode())
         self._record_ids = list(self._bars.record_ids())
         self._sync_annotation_kind_filters()
+        self._names.set_descriptions(_fasta_header_descriptions(self._path))
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()
@@ -9251,8 +9628,10 @@ class MultiSequenceOverviewPanel(QWidget):
         # Apply saved sort after rows are loaded (original order until then).
         self._bars.sort_rows(self._rail.sequence_sort_mode())
         self._record_ids = list(self._bars.record_ids())
+        self._remember_msa_saved_state()
         self._restore_msa_diff_standard_from_settings()
         self._sync_annotation_kind_filters()
+        self._names.set_descriptions(_fasta_header_descriptions(self._path))
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()
@@ -9538,6 +9917,8 @@ class MultiSequenceOverviewPanel(QWidget):
             return
         opts = load_msa_clean_options()
         dialog = MsaCleanParamsDialog(initial=opts, parent=self)
+        # Cleans this alignment, not the Files-panel selection.
+        set_fixed_selected_inputs(dialog, [self._path])
         if not dialog.exec():
             return
         opts = dialog.options()
@@ -9627,6 +10008,8 @@ class MultiSequenceOverviewPanel(QWidget):
         from repeatviewer.backends.teaid_plotter import TeaidInputError, con_generater
         from repeatviewer.job_options import ConsensusOptions, load_consensus_options
 
+        if not self.ensure_msa_saved("Consensus"):
+            return
         cons_opts = opts if opts is not None else load_consensus_options()
         if not isinstance(cons_opts, ConsensusOptions):
             cons_opts = load_consensus_options()
@@ -11538,12 +11921,22 @@ class MultiSequenceOverviewPanel(QWidget):
         # Name-column / whole-sequence selection (not a regional matrix box).
         sequence_sel = bool(selected_rows) and not self._bars.is_regional_selection()
 
+        from repeatviewer.keyboard_shortcuts import (
+            SEQ_COPY_UNGAPPED_KEY,
+            SEQ_EXTRACT_KEY,
+            SEQ_EXTRACT_UNGAPPED_KEY,
+            fill_gaps_key,
+            panel_delete_key,
+            show_shortcut,
+        )
+
         add_action = menu.addAction("Add feature…")
         add_action.triggered.connect(self._on_add_feature_clicked)
 
         if sequence_sel:
             menu.addSeparator()
             rename = menu.addAction("Rename sequence")
+            show_shortcut(rename, Qt.Key.Key_F2)
             rename.setEnabled(len(selected_rows) == 1)
             rename.triggered.connect(self._rename_selected_sequence)
             if self.is_msa_mode():
@@ -11553,13 +11946,17 @@ class MultiSequenceOverviewPanel(QWidget):
 
         menu.addSeparator()
         copy_seq = menu.addAction("Copy Sequence")
+        show_shortcut(copy_seq, QKeySequence.StandardKey.Copy)
         copy_ungapped = None
         if self.is_msa_mode():
             copy_ungapped = menu.addAction("Copy Sequence without gap")
+            show_shortcut(copy_ungapped, SEQ_COPY_UNGAPPED_KEY)
         extract = menu.addAction("Extract Sequence")
+        show_shortcut(extract, SEQ_EXTRACT_KEY)
         extract_ungapped = None
         if self.is_msa_mode():
             extract_ungapped = menu.addAction("Extract Sequence without gap")
+            show_shortcut(extract_ungapped, SEQ_EXTRACT_UNGAPPED_KEY)
         if region is not None:
             start, end = region
             copy_seq.triggered.connect(
@@ -11611,6 +12008,7 @@ class MultiSequenceOverviewPanel(QWidget):
 
         menu.addSeparator()
         delete = menu.addAction("Delete")
+        show_shortcut(delete, panel_delete_key())
         can_delete = bool(
             self._bars.selected_features()
             or (self.is_msa_mode() and region is not None)
@@ -11626,7 +12024,86 @@ class MultiSequenceOverviewPanel(QWidget):
         else:
             delete.setToolTip("Remove selected sequence(s) or feature(s).")
         delete.triggered.connect(self._on_delete_clicked)
+        if self.is_msa_mode():
+            fill = menu.addAction("Replace with Gaps -")
+            show_shortcut(fill, fill_gaps_key())
+            fill.setToolTip("Replace the selection with gaps (-), keeping the alignment length.")
+            fill.setEnabled(
+                not self._bars.selected_features()
+                and (region is not None or sequence_sel)
+            )
+            fill.triggered.connect(self._fill_selection_with_gaps)
         return menu
+
+    def _fill_selection_with_gaps(self) -> None:
+        """Menu twin of Shift+Delete: fill the MSA selection with '-'."""
+        if not self.is_msa_mode():
+            return
+        if self._bars.region_selection() is not None:
+            self._delete_selected_msa_edit(hard_delete=False)
+        elif self._bars.selected_rows() and not self._bars.is_regional_selection():
+            self._delete_selected_msa_rows(hard_delete=False)
+
+    def _has_copyable_selection(self) -> bool:
+        if self._bars.region_selection() is not None:
+            return True
+        return bool(self._bars.selected_rows()) and not self._bars.is_regional_selection()
+
+    def _copy_selection(self, *, without_gaps: bool = False) -> None:
+        region = self._bars.region_selection()
+        if region is not None:
+            self._copy_region_sequence(region[0], region[1], without_gaps=without_gaps)
+        elif self._has_copyable_selection():
+            self._copy_selected_sequences(without_gaps=without_gaps)
+
+    def _extract_selection(self, *, without_gaps: bool = False) -> None:
+        region = self._bars.region_selection()
+        if region is not None:
+            self._extract_region_sequence(region[0], region[1], without_gaps=without_gaps)
+        elif self._has_copyable_selection():
+            self._extract_selected(without_gaps=without_gaps)
+
+    def handle_shortcut_key(self, event: QKeyEvent) -> bool:
+        """Keys for the right-click items (shown beside them in the menu).
+
+        ⌘C / F2 arrive here from Edit > Copy / Rename, which pass the key on
+        to the focused widget; ⌥⌘C, ⌘E and ⌥⌘E come straight from the keyboard.
+        """
+        from repeatviewer.keyboard_shortcuts import (
+            SEQ_COPY_UNGAPPED_KEY,
+            SEQ_EXTRACT_KEY,
+            SEQ_EXTRACT_UNGAPPED_KEY,
+            event_matches,
+        )
+
+        msa = self.is_msa_mode()
+        if event_matches(event, SEQ_COPY_UNGAPPED_KEY):
+            if not (msa and self._has_copyable_selection()):
+                return False
+            self._copy_selection(without_gaps=True)
+            return True
+        if event_matches(event, SEQ_EXTRACT_UNGAPPED_KEY):
+            if not (msa and self._has_copyable_selection()):
+                return False
+            self._extract_selection(without_gaps=True)
+            return True
+        if event_matches(event, QKeySequence.StandardKey.Copy):
+            if not self._has_copyable_selection():
+                return False
+            self._copy_selection()
+            return True
+        if event_matches(event, SEQ_EXTRACT_KEY):
+            if not self._has_copyable_selection():
+                return False
+            self._extract_selection()
+            return True
+        if event_matches(event, Qt.Key.Key_F2):
+            rows = self._bars.selected_rows()
+            if len(rows) != 1 or self._bars.is_regional_selection():
+                return False
+            self._rename_selected_sequence()
+            return True
+        return False
 
     def _show_overview_context_menu(self, global_pos: QPoint) -> None:
         self._build_overview_context_menu().exec(global_pos)
@@ -11684,9 +12161,7 @@ class MultiSequenceOverviewPanel(QWidget):
                 )
             new_ids = list(self._record_ids)
             new_ids[row] = new_id
-            if self._bars.is_msa_mode():
-                write_aligned_fasta_rows(self._path, new_ids, sequences)
-            else:
+            if not self._bars.is_msa_mode():
                 write_fasta_rows(self._path, new_ids, sequences)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Rename sequence", str(exc))
@@ -11726,6 +12201,14 @@ class MultiSequenceOverviewPanel(QWidget):
             self._bars.set_region_selection(keep_region[0], keep_region[1])
         self._sync_names_column()
         self._update_scale()
+        if self._bars.is_msa_mode():
+            # Alignment edits wait for Save; the rename goes with them.
+            self._note_msa_rows_edited()
+            self._annotations_dirty = True
+            self.statusMessage.emit(
+                f"Renamed “{old_id}” → “{new_id}”. Not saved yet · Save writes it."
+            )
+            return
         try:
             json_path, _gff = save_annotations_multi(
                 self._path,
@@ -11881,6 +12364,25 @@ class MultiSequenceOverviewPanel(QWidget):
         chosen_start, chosen_end, name, reverse = dialog.values()
         from repeatviewer.backends.dotplot import reverse_complement
 
+        if self.is_msa_mode() and not without_gaps:
+            gapped = 0
+            try:
+                for rid in targets:
+                    seq = self._sequence_text_for_id(rid)
+                    a = max(1, min(int(chosen_start), len(seq)))
+                    b = max(1, min(int(chosen_end), len(seq)))
+                    if b < a:
+                        a, b = b, a
+                    if _has_alignment_gap(seq[a - 1 : b]):
+                        gapped += 1
+            except (OSError, ValueError):
+                gapped = 0
+            if gapped:
+                choice = ask_extract_gaps(self, title, gapped, len(targets))
+                if choice is None:
+                    return
+                without_gaps = choice == "strip"
+
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
         out_path = self._output_folder() / f"{safe}.fasta"
         if out_path.exists():
@@ -11945,6 +12447,24 @@ class MultiSequenceOverviewPanel(QWidget):
                 "Select one or more sequences, then Extract.",
             )
             return
+        if not self.ensure_msa_saved("Extract Sequence"):
+            return
+
+        if self.is_msa_mode() and not without_gaps:
+            gapped = 0
+            try:
+                for rid in ids:
+                    if _has_alignment_gap(self._sequence_text_for_id(rid)):
+                        gapped += 1
+            except (OSError, ValueError):
+                gapped = 0
+            if gapped:
+                choice = ask_extract_gaps(self, title, gapped, len(ids))
+                if choice is None:
+                    return
+                if choice == "strip":
+                    without_gaps = True
+                    title = "Extract Sequence without gap"
 
         out_dir = self._output_folder()
         if self.is_msa_mode() and len(ids) == 1:

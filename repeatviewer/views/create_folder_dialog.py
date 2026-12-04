@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 from datetime import datetime
 from pathlib import Path
@@ -21,12 +22,60 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-DEFAULT_FOLDER_NAME = "untitled folder"
+DEFAULT_FOLDER_NAME = "untitled_folder"
 
 # ``:`` is illegal in Finder, NUL is illegal everywhere, and a backslash in a
 # segment is almost always a Windows path pasted by mistake.
 _ILLEGAL_SEGMENT_CHARS = frozenset(':\\\0')
 _RESERVED_SEGMENTS = frozenset({".", ".."})
+
+
+def replace_spaces(name: str) -> str:
+    """One space → ``_``, two spaces → ``__`` (same rule as the import prompt)."""
+    return name.replace(" ", "_")
+
+
+SPACES_TIP = (
+    "Tip: tools such as BLAST and TE-Aid can fail on paths with spaces. "
+    "Use _ instead."
+)
+
+
+def ask_about_spaces_in_name(parent: QWidget | None, name: str, *, title: str) -> str | None:
+    """Warn when a new folder name contains spaces and offer ``_`` instead.
+
+    Returns the name to use (converted or kept as typed), or ``None`` when the
+    user cancels and wants to keep editing.
+    """
+    if " " not in name:
+        return name
+    fixed = replace_spaces(name)
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(title)
+    # macOS draws QMessageBox main text bold; use rich text at normal weight
+    # and bold only the key parts.
+    shown, shown_fixed = html.escape(name), html.escape(fixed)
+    box.setTextFormat(Qt.TextFormat.RichText)
+    box.setText(
+        "<div style='font-weight:normal'>"
+        f"<p>The folder name “{shown}” <b>contains spaces</b>.</p>"
+        "<p>Tools such as BLAST and TE-Aid can fail on paths with spaces.</p>"
+        "<p>Recommendation: <b>replace each space with an underscore (_)</b>.<br>"
+        f"Example: {shown} → <b>{shown_fixed}</b></p>"
+        "</div>"
+    )
+    convert_btn = box.addButton("Convert spaces to _", QMessageBox.ButtonRole.AcceptRole)
+    keep_btn = box.addButton("Keep as is", QMessageBox.ButtonRole.DestructiveRole)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(convert_btn)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is convert_btn:
+        return fixed
+    if clicked is keep_btn:
+        return name
+    return None
 
 
 def expand_name_tokens(name: str, *, now: datetime | None = None) -> str:
@@ -100,6 +149,8 @@ def validate_folder_name(parent: Path | None, raw_name: str) -> tuple[bool, str]
         return True, f"Creates {len(segments)} nested folders."
     if name != raw:
         return True, f"Creates “{name}”."
+    if " " in name:
+        return True, SPACES_TIP
     return True, ""
 
 
@@ -333,4 +384,15 @@ class CreateFolderDialog(QDialog):
             if message:
                 QMessageBox.warning(self, self.windowTitle(), message)
             return
+        raw = self._name_edit.text().strip()
+        if " " in raw:
+            chosen = ask_about_spaces_in_name(self, raw, title=self.windowTitle())
+            if chosen is None:
+                self._name_edit.setFocus()
+                return
+            if chosen != raw:
+                self._name_edit.setText(chosen)
+                # The converted name may already exist; re-run the checks.
+                self._accept()
+                return
         self.accept()

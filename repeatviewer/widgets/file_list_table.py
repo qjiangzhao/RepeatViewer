@@ -6,7 +6,17 @@ import platform
 from pathlib import Path
 
 from PySide6.QtCore import QItemSelectionModel, QMimeData, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QDrag, QFont, QFontMetrics, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QDrag,
+    QFont,
+    QFontMetrics,
+    QKeySequence,
+    QMouseEvent,
+    QPainter,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -26,7 +36,14 @@ from repeatviewer.backends.blast_genome_plot import (
     is_blast_table_file,
     is_te_hit_table_file,
 )
+from repeatviewer.backends.annotation_extract import is_extractable_annotation
 from repeatviewer.backends.cyto_images import image_count_for_sequence
+from repeatviewer.keyboard_shortcuts import (
+    DELETE_FILES_KEY,
+    IS_MAC,
+    panel_delete_key,
+    show_shortcut,
+)
 from repeatviewer.backends.separate_fasta import count_fasta_sequences
 from repeatviewer.browser_file_metadata import BrowserFileMetadata
 from repeatviewer.ui.theme import item_view_checkbox_stylesheet
@@ -182,6 +199,7 @@ class FileListTableWidget(QTableWidget):
     separate_fasta_subfolders_requested = Signal(Path)
     extract_sequences_requested = Signal(Path)      # pick records out of one file
     extract_hit_subjects_requested = Signal(Path)  # hit table -> subject sequences
+    extract_annotation_sequences_requested = Signal(Path)  # GFF/GTF/BED -> FASTA
     group_sequences_requested = Signal(list)        # combine several files
     new_folder_with_files_requested = Signal(list)  # copy selection into a new folder
     blast_genome_map_requested = Signal(Path)
@@ -1319,7 +1337,10 @@ class FileListTableWidget(QTableWidget):
                             "Find in this document…",
                             lambda p=path: self.find_in_document_requested.emit(p),
                         )
-                    menu.addAction("Rename", lambda: self.rename_file_requested.emit(path))
+                    show_shortcut(
+                        menu.addAction("Rename", lambda: self.rename_file_requested.emit(path)),
+                        Qt.Key.Key_F2,
+                    )
                     if path.suffix.lower() in _FASTA_SUFFIXES:
                         menu.addAction(
                             "Add as BLAST Database…",
@@ -1375,10 +1396,11 @@ class FileListTableWidget(QTableWidget):
                                 "TE Density Plot",
                                 lambda bt=blast_txt: self.blast_genome_map_requested.emit(bt),
                             )
-                    if is_blast_table_file(path):
+                    if is_blast_table_file(path) or is_extractable_annotation(path):
+                        # GFF / GTF / BED / BLAST output (any -outfmt): one window.
                         menu.addAction(
-                            "Extract Subject Sequences",
-                            lambda bt=path: self.extract_hit_subjects_requested.emit(bt),
+                            "Extract Sequences…",
+                            lambda a=path: self.extract_annotation_sequences_requested.emit(a),
                         )
                     if is_te_hit_table_file(path):
                         menu.addAction(
@@ -1421,8 +1443,14 @@ class FileListTableWidget(QTableWidget):
                     lambda ps=list(paths): self.new_folder_with_files_requested.emit(ps),
                 )
                 menu.addSeparator()
-                menu.addAction("Cut", lambda: self.cut_files_requested.emit(paths))
-                menu.addAction("Copy", lambda: self.copy_files_requested.emit(paths))
+                show_shortcut(
+                    menu.addAction("Cut", lambda: self.cut_files_requested.emit(paths)),
+                    QKeySequence.StandardKey.Cut,
+                )
+                show_shortcut(
+                    menu.addAction("Copy", lambda: self.copy_files_requested.emit(paths)),
+                    QKeySequence.StandardKey.Copy,
+                )
                 if len(paths) == 1:
                     menu.addAction(
                         "Copy Path",
@@ -1434,7 +1462,10 @@ class FileListTableWidget(QTableWidget):
                         lambda ps=list(paths): self._copy_file_paths_to_clipboard(ps),
                     )
                 if can_paste:
-                    menu.addAction("Paste", lambda: self.paste_files_requested.emit())
+                    show_shortcut(
+                        menu.addAction("Paste", lambda: self.paste_files_requested.emit()),
+                        QKeySequence.StandardKey.Paste,
+                    )
                 menu.addSeparator()
                 if len(paths) == 1:
                     menu.addAction(
@@ -1459,14 +1490,21 @@ class FileListTableWidget(QTableWidget):
                 self._add_file_color_menu(menu, paths)
                 menu.addSeparator()
                 if len(paths) == 1:
-                    menu.addAction("Delete", lambda: self.delete_files_requested.emit(paths))
+                    delete_act = menu.addAction(
+                        "Delete", lambda: self.delete_files_requested.emit(paths)
+                    )
                 else:
-                    menu.addAction(
+                    delete_act = menu.addAction(
                         f"Delete {len(paths)} Files",
                         lambda: self.delete_files_requested.emit(paths),
                     )
+                # ⌘⌫ on macOS (as in Finder); Del on Windows / Linux.
+                show_shortcut(delete_act, DELETE_FILES_KEY if IS_MAC else panel_delete_key())
             elif can_paste:
-                menu.addAction("Paste", lambda: self.paste_files_requested.emit())
+                show_shortcut(
+                    menu.addAction("Paste", lambda: self.paste_files_requested.emit()),
+                    QKeySequence.StandardKey.Paste,
+                )
 
             # Grouping needs several FASTA files, so it belongs on a multi-selection.
             fasta_paths = [p for p in paths if p.suffix.lower() in _FASTA_SUFFIXES]

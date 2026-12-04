@@ -766,8 +766,14 @@ def extend_sequences_by_header(
                         sequence = genome[chrom].seq[new_start:new_end]
                         if strand == "-":
                             sequence = sequence.reverse_complement()
+                        # Keep the rest of the header (e.g. "gene AT1G01010"
+                        # from Extract Sequences); only the location changes.
+                        desc = str(record.description or "").strip()
+                        desc = desc[len(header_id):].strip() if desc.startswith(header_id) else ""
+                        # Extend returns the genomic span, so it is no longer spliced.
+                        desc = " ".join(t for t in desc.split() if not t.startswith("joined="))
                         SeqIO.write(
-                            SeqRecord(sequence, id=bed_key, description=""),
+                            SeqRecord(sequence, id=bed_key, description=desc),
                             out_fasta,
                             "fasta",
                         )
