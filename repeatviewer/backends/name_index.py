@@ -343,7 +343,7 @@ class NameIndex:
         with self._lock:
             for key, index in self._roots.items():
                 if target == key or target.startswith(key.rstrip(os.sep) + os.sep):
-                    index.scanned_at = 0.0
+                    index.scanned_at = float("-inf")
                     break
 
     def close(self) -> None:

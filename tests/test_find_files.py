@@ -194,6 +194,12 @@ def test_find_window_reveals_file_and_folder(app, tree: Path) -> None:
         assert dialog.isVisible()
         QTest.keyClick(dialog.query_edit(), Qt.Key.Key_Escape)
         assert dialog.isVisible()
+        # The title-bar close button (a close event) does close it.
+        dialog.close()
+        app.processEvents()
+        assert not dialog.isVisible()
+        window._show_find_files()
+        assert dialog.isVisible()
         assert dialog.parentWidget() is window
         target = (tree / "BetaRepeatDB" / "Test with gap").resolve()
         assert window._current_folder == target

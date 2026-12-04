@@ -110,12 +110,6 @@ _SETTINGS_HELP = (
     "<code>bedtools slop</code>. Joining pieces gives the same sequence as "
     "<code>getfasta -split</code> on a BED12 transcript."
 )
-_TYPES_HELP = (
-    "Gene-model features to extract. Only the kinds found in the input are shown.<br>"
-    "<b>Transcript</b> covers mRNA, transcript and other RNA features.<br>"
-    "Files without gene features (BED, repeat annotation) are extracted whole."
-)
-
 SETTINGS_GROUP = "annotation_extract"
 
 
@@ -129,7 +123,9 @@ class AnnotationExtractSettings:
     upstream: int = 0
     downstream: int = 0
     strand_aware: bool = True
-    join_parts: bool = False
+    #: On by default (qian, 2026-12-04): exons / CDS / UTRs of one transcript
+    #: come out as one spliced sequence.
+    join_parts: bool = True
     #: BLAST inputs: whole subject sequences instead of the hit regions.
     blast_whole: bool = False
     last_dialog_tab: str = TAB_EXTRACT
@@ -149,12 +145,12 @@ def load_annotation_extract_settings() -> AnnotationExtractSettings:
             type_groups=[
                 g for g in (groups or []) if g in known or g.startswith(RAW_TYPE_PREFIX)
             ] or d.type_groups,
-            filter_text=str(raw.get("filter_text", "") or ""),
+            filter_text="",  # Attribute filter removed from the window (qian)
             name_key=str(raw.get("name_key", d.name_key) or d.name_key),
             upstream=max(0, int(raw.get("upstream", 0) or 0)),
             downstream=max(0, int(raw.get("downstream", 0) or 0)),
             strand_aware=_to_bool(raw.get("strand_aware"), d.strand_aware),
-            join_parts=_to_bool(raw.get("join_parts"), d.join_parts),
+            join_parts=_to_bool(raw.get("join_pieces"), d.join_parts),
             blast_whole=_to_bool(raw.get("blast_whole"), d.blast_whole),
             last_dialog_tab=str(raw.get("last_dialog_tab", TAB_EXTRACT)),
             show_process_window=_to_bool(raw.get("show_process_window"),
@@ -176,7 +172,7 @@ def save_annotation_extract_settings(s: AnnotationExtractSettings) -> None:
         "upstream": int(s.upstream),
         "downstream": int(s.downstream),
         "strand_aware": bool(s.strand_aware),
-        "join_parts": bool(s.join_parts),
+        "join_pieces": bool(s.join_parts),
         "blast_whole": bool(s.blast_whole),
         "last_dialog_tab": s.last_dialog_tab if s.last_dialog_tab != DIALOG_TAB_OPTIONS
         else TAB_EXTRACT,
@@ -408,6 +404,8 @@ class AnnotationExtractDialog(QDialog):
         self._types_grid.setHorizontalSpacing(16)
         self._types_grid.setVerticalSpacing(2)
         self._type_checks: dict[str, QCheckBox] = {}
+        self._types_more: QPushButton | None = None
+        self._types_expanded = False
         self._types_note = QLabel(self)
         self._types_note.setObjectName("ToolHintLabel")
         # One line, no wrapping: a wrapped label in a form row is measured
@@ -442,8 +440,11 @@ class AnnotationExtractDialog(QDialog):
             "blocks of each line. Joined in genome order, then reverse-complemented "
             "on the minus strand (spliced CDS / transcript)."
         )
+        # Output name is not shown in the window (qian, 2026-12-04); kept as a
+        # hidden label only so tests/tools can still read the planned name.
         self._out_note = QLabel(self)
         self._out_note.setObjectName("ToolHintLabel")
+        self._out_note.hide()
         for w in (self._strand, self._join):
             w.toggled.connect(self._update_note)
         for w in (self._upstream, self._downstream):
@@ -470,17 +471,17 @@ class AnnotationExtractDialog(QDialog):
         self._blast_label = QLabel("BLAST hits:")
         form.addRow(self._blast_label, self._blast_box)
         self._types_label = QLabel("Feature types:")
-        form.addRow(self._types_label, field_with_help(self._types_box, "Feature types",
-                                                       _TYPES_HELP, stretch=True))
+        form.addRow(self._types_label, self._types_box)
         self._types_note_label = QLabel("")
         form.addRow(self._types_note_label, self._types_note)
-        form.addRow("Attribute filter:", self._filter)
+        # Attribute filter removed from the window (qian, 2026-12-04).
+        self._filter.setText("")
+        self._filter.hide()
         form.addRow("Label sequences by:", self._name_by)
         form.addRow("Upstream flank:", self._upstream)
         form.addRow("Downstream flank:", self._downstream)
         form.addRow("", self._strand)
         form.addRow("", self._join)
-        form.addRow("", self._out_note)
         self._settings_forms.append(form)
         self._form = form
         root.addWidget(basic)
@@ -654,10 +655,20 @@ class AnnotationExtractDialog(QDialog):
         tick_all_raw = not any(k in self._wanted_groups for k in raw)
         genes = [k for k in order if not k.startswith(RAW_TYPE_PREFIX)]
         tick_gene = not any(k in self._wanted_groups for k in genes)
-        # Long type names (TE annotations) get 2 columns so none is cut off.
-        columns = 3 if all(len(labels[k]) <= 14 for k in order) else 2
-        for i, key in enumerate(order):
+        if self._types_more is not None:
+            self._types_more.setParent(None)
+            self._types_more.deleteLater()
+            self._types_more = None
+        boxes: list[QCheckBox] = []
+        for key in order:
             box = QCheckBox(f"{labels[key]}  ({counts[key]:,})", self._types_box)
+            box.ensurePolished()
+            boxes.append(box)
+        # As many columns as fit without one label covering the next.
+        widest = max((b.sizeHint().width() for b in boxes), default=0) + 16
+        room = max(TOOL_PARAMS_FIELD_WIDTH + 120, 380)
+        columns = max(1, min(3, room // widest)) if widest else 1
+        for i, (key, box) in enumerate(zip(order, boxes)):
             box.setMinimumWidth(box.sizeHint().width())
             box.setProperty("group_key", key)
             box.setChecked(key in self._wanted_groups
@@ -666,6 +677,24 @@ class AnnotationExtractDialog(QDialog):
             box.toggled.connect(self._update_note)
             self._types_grid.addWidget(box, i // columns, i % columns)
             self._type_checks[key] = box
+        # Many types: show the first rows only, with More… for the rest.
+        limit = max(4, columns * 2)
+        hidden = len(boxes) - limit
+        if hidden > 0:
+            for box in boxes[limit:]:
+                box.setVisible(self._types_expanded)
+            more = QPushButton(self._types_box)
+            more.setFlat(True)
+            more.setCursor(Qt.CursorShape.PointingHandCursor)
+            more.setStyleSheet("QPushButton { color: palette(link); border: none; "
+                               "padding: 0; text-align: left; }")
+            more.setText("Fewer" if self._types_expanded else f"More… ({hidden} more)")
+            more.clicked.connect(self._toggle_more_types)
+            shown = len(boxes) if self._types_expanded else limit
+            row = (shown + columns - 1) // columns
+            self._types_grid.addWidget(more, row, 0, 1, columns,
+                                       Qt.AlignmentFlag.AlignLeft)
+            self._types_more = more
         if not files:
             note = "Select a GFF, GTF, BED or BLAST file first."
         elif not order and not blast_files:
@@ -749,6 +778,10 @@ class AnnotationExtractDialog(QDialog):
         self._genome.reload(list(genomes), reference,
                             keep=keep or (str(current) if current and current != _BROWSE
                                           else None))
+
+    def _toggle_more_types(self) -> None:
+        self._types_expanded = not self._types_expanded
+        self._refresh_types()
 
     def _on_blast_mode(self, *_a) -> None:
         """Hit-region settings do not apply to whole subject sequences."""

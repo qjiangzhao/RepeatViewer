@@ -2,7 +2,7 @@
 
 Results come from the in-memory :class:`~repeatviewer.backends.name_index.NameIndex`
 as the user types, so nothing here touches the disk. Choosing a result
-(click, Return or "Show in Folders") selects it in the Folders tree and Files
+(click or Return) selects it in the Folders tree and Files
 panel. The window stays open, above the main window only (it is a child of it),
 until its Close button is clicked.
 """
@@ -278,15 +278,11 @@ class FindFilesDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
         buttons.addStretch(1)
+        # Clicking a result shows it, so Close is the only button.
         self._close_btn = QPushButton("Close")
         self._close_btn.setAutoDefault(False)
         self._close_btn.clicked.connect(self.close)
-        self._show_btn = QPushButton("Show in Folders")
-        self._show_btn.setObjectName("FindFilesShow")
-        self._show_btn.setDefault(True)
-        self._show_btn.clicked.connect(self.show_current)
         buttons.addWidget(self._close_btn)
-        buttons.addWidget(self._show_btn)
         layout.addLayout(buttons)
 
         self._timer = QTimer(self)
@@ -375,7 +371,7 @@ class FindFilesDialog(QDialog):
 
     # ---------------------------------------------------------------- status
     def _update_buttons(self) -> None:
-        self._show_btn.setEnabled(self.current_hit() is not None)
+        pass
 
     def _update_status(self) -> None:
         roots, n_dirs, n_files = self._index.counts()
@@ -395,11 +391,6 @@ class FindFilesDialog(QDialog):
             text = f"Searching {where}."
             if scanning:
                 text = f"Reading folder names… {where} so far."
-            else:
-                text += (
-                    " Several words must all appear; <b>folder/name</b> looks "
-                    "inside matching folders."
-                )
             self._status.setText(text)
             return
         count = len(result.hits)
@@ -408,7 +399,7 @@ class FindFilesDialog(QDialog):
         else:
             plus = "+" if result.more else ""
             head = f"<b>{count:,}{plus}</b> match{'es' if count != 1 or plus else ''}"
-        tail = f" in {where} · {result.seconds * 1000:.0f} ms"
+        tail = f" in {where}"
         if scanning:
             tail += " · still reading folder names…"
         self._status.setText(head + tail)
@@ -455,9 +446,6 @@ class FindFilesDialog(QDialog):
             event.accept()
             return
         super().keyPressEvent(event)
-
-    def reject(self) -> None:  # noqa: D401 - Qt API
-        """Ignore Esc-style rejects; the Close button calls close()."""
 
     def _place_over_parent(self) -> None:
         parent = self.parentWidget()
