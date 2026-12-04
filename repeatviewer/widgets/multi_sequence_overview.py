@@ -6008,7 +6008,7 @@ def confirm_delete_sequences(
     box.setIcon(QMessageBox.Icon.Warning)
     box.setWindowTitle("Delete sequences")
     box.setText(f"Delete {count} sequence{plural} from {Path(path).name}?")
-    info = f"The file is changed on disk. {undo} undoes it while this tab is open."
+    info = f"{undo} undoes it. The file changes only when you click Save."
     if tree is not None:
         info += (
             f"\n\nThe tree {tree.name} was built from this alignment. Show in alignment "
@@ -6020,6 +6020,39 @@ def confirm_delete_sequences(
     box.setDefaultButton(cancel)
     box.exec()
     return box.clickedButton() is delete
+
+
+def ask_extract_gaps(parent: QWidget, title: str, gapped: int, total: int) -> str | None:
+    """Gaps in an MSA extract: "strip" (Remove Gaps), "keep" (Keep Gaps) or None (Cancel)."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(title)
+    if total <= 1:
+        box.setText("This sequence has alignment gaps (-). Remove them?")
+    elif gapped >= total:
+        box.setText(f"All {total} sequences have alignment gaps (-). Remove them?")
+    else:
+        box.setText(f"{gapped} of {total} sequences have alignment gaps (-). Remove them?")
+    box.setInformativeText(
+        "BLAST, primer design, dotplots and most other tools need plain sequence. "
+        "Keep Gaps only if you want the aligned rows, for example for another MSA."
+    )
+    strip = box.addButton("Remove Gaps", QMessageBox.ButtonRole.AcceptRole)
+    keep = box.addButton("Keep Gaps", QMessageBox.ButtonRole.ActionRole)
+    cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(strip)
+    box.setEscapeButton(cancel)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is strip:
+        return "strip"
+    if clicked is keep:
+        return "keep"
+    return None
+
+
+def _has_alignment_gap(seq: str) -> bool:
+    return "-" in seq or "." in seq
 
 
 class MultiSequenceOverviewPanel(QWidget):
@@ -8036,6 +8069,8 @@ class MultiSequenceOverviewPanel(QWidget):
         target_ids = list(record_ids or self._selected_record_ids())
         if not target_ids:
             return
+        if not self.ensure_msa_saved(title):
+            return
         # Refuse to start while MainWindow is already running BLAST / TE-Aid / etc.
         main = self._main_window_for_job_progress()
         if main is not None and hasattr(main, "_any_background_job_running"):
@@ -8277,6 +8312,11 @@ class MultiSequenceOverviewPanel(QWidget):
         self._update_scale()
 
     def _persist_overview_features(self) -> Path | None:
+        if self.has_unsaved_msa_edits():
+            # The FASTA on disk is older: keep annotations with it until Save.
+            self.__dict__["_annotations_deferred"] = True
+            self._annotations_dirty = True
+            return None
         try:
             _json, gff_path = save_annotations_multi(
                 self._path,
@@ -8287,6 +8327,9 @@ class MultiSequenceOverviewPanel(QWidget):
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Save failed", str(exc))
             return None
+        if self.__dict__.pop("_annotations_deferred", False):
+            # Undo went back to the saved alignment: the held annotations are written now.
+            self._annotations_dirty = False
         if gff_path is not None:
             self.annotationsSaved.emit(gff_path)
         return gff_path
@@ -8384,12 +8427,6 @@ class MultiSequenceOverviewPanel(QWidget):
                 )
             new_features[rid] = feats
 
-        try:
-            write_aligned_fasta_rows(self._path, self._record_ids, new_seqs)
-        except (OSError, ValueError) as exc:
-            self._feature_undo_stack.pop()
-            QMessageBox.critical(self, "Edit", str(exc))
-            return
 
         self._features = new_features
         self._lengths = {rid: width for rid in self._record_ids}
@@ -8413,6 +8450,7 @@ class MultiSequenceOverviewPanel(QWidget):
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         scope = (
             f"{len(rows)} sequence(s)"
@@ -8422,7 +8460,7 @@ class MultiSequenceOverviewPanel(QWidget):
         label = "gaps" if ch == "-" else f"'{ch}'"
         self.statusMessage.emit(
             f"Replaced columns {start}–{end} with {label} on {scope}. "
-            "Ctrl+Z to undo."
+            "Not saved yet · Ctrl+Z to undo."
         )
 
     def _delete_selected_features(self) -> None:
@@ -8584,12 +8622,6 @@ class MultiSequenceOverviewPanel(QWidget):
                     "Cannot delete every sequence. Leave at least one.",
                 )
                 return
-            try:
-                write_aligned_fasta_rows(self._path, new_ids, new_seqs)
-            except (OSError, ValueError) as exc:
-                self._feature_undo_stack.pop()
-                QMessageBox.critical(self, title, str(exc))
-                return
             self._record_ids = new_ids
             self._features = new_features
             self._lengths = {rid: new_width for rid in new_ids}
@@ -8608,10 +8640,11 @@ class MultiSequenceOverviewPanel(QWidget):
             self._sync_names_column()
             self._update_scale()
             self._sync_header_position_spins()
+            self._note_msa_rows_edited()
             self._persist_overview_features()
             self.statusMessage.emit(
                 f"Removed {len(row_set)} sequence(s) · "
-                f"{len(new_ids)} remain. Ctrl+Z to undo."
+                f"{len(new_ids)} remain. Not saved yet · Ctrl+Z to undo."
             )
             return
 
@@ -8635,12 +8668,6 @@ class MultiSequenceOverviewPanel(QWidget):
                     feats, 1, width, sequence=seq
                 )
             new_features[rid] = feats
-        try:
-            write_aligned_fasta_rows(self._path, self._record_ids, new_seqs)
-        except (OSError, ValueError) as exc:
-            self._feature_undo_stack.pop()
-            QMessageBox.critical(self, title, str(exc))
-            return
         self._features = new_features
         keep_ppb = self._bars.pixels_per_base()
         keep_sel = list(row_set)
@@ -8655,9 +8682,10 @@ class MultiSequenceOverviewPanel(QWidget):
         self._bars.set_region_selection(None)
         self._sync_names_column()
         self._update_scale()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         self.statusMessage.emit(
-            f"Filled {len(row_set)} sequence(s) with gaps. Ctrl+Z to undo."
+            f"Filled {len(row_set)} sequence(s) with gaps. Not saved yet · Ctrl+Z to undo."
         )
 
     def _delete_selected_msa_edit(self, *, hard_delete: bool) -> None:
@@ -8753,12 +8781,6 @@ class MultiSequenceOverviewPanel(QWidget):
                 "Cannot delete the entire alignment. Leave at least one column.",
             )
             return
-        try:
-            write_aligned_fasta_rows(self._path, self._record_ids, new_seqs)
-        except (OSError, ValueError) as exc:
-            self._feature_undo_stack.pop()
-            QMessageBox.critical(self, title, str(exc))
-            return
 
         self._features = new_features
         self._lengths = {rid: new_width for rid in self._record_ids}
@@ -8777,6 +8799,7 @@ class MultiSequenceOverviewPanel(QWidget):
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         if hard_delete:
             scope = (
@@ -8786,7 +8809,7 @@ class MultiSequenceOverviewPanel(QWidget):
             )
             self.statusMessage.emit(
                 f"Removed columns {start}–{end} from {scope} · "
-                f"{new_width} columns remain. Ctrl+Z to undo."
+                f"{new_width} columns remain. Not saved yet · Ctrl+Z to undo."
             )
         else:
             scope = (
@@ -8796,7 +8819,7 @@ class MultiSequenceOverviewPanel(QWidget):
             )
             self.statusMessage.emit(
                 f"Filled columns {start}–{end} with gaps on {scope}. "
-                "Ctrl+Z to undo."
+                "Not saved yet · Ctrl+Z to undo."
             )
 
     def _restore_features(self, quiet: bool = False) -> None:
@@ -8832,11 +8855,6 @@ class MultiSequenceOverviewPanel(QWidget):
                 if snap.lengths is not None
                 else {rid: new_width for rid in new_ids}
             )
-            try:
-                write_aligned_fasta_rows(self._path, new_ids, new_seqs)
-            except (OSError, ValueError) as exc:
-                QMessageBox.critical(self, "Restore", str(exc))
-                return
             keep_ppb = self._bars.pixels_per_base()
             self._bars.set_msa_data(
                 new_ids,
@@ -8854,10 +8872,12 @@ class MultiSequenceOverviewPanel(QWidget):
             self._sync_names_column()
             self._update_scale()
             self._sync_header_position_spins()
+            self._note_msa_rows_edited()
             self._persist_overview_features()
-            self.statusMessage.emit("Restored previous MSA and features.")
+            self.statusMessage.emit("Restored previous MSA and features. Not saved yet.")
             return
         self._refresh_features_after_edit()
+        self._note_msa_rows_edited()
         self._persist_overview_features()
         self.statusMessage.emit("Restored previous feature state.")
 
@@ -9015,8 +9035,72 @@ class MultiSequenceOverviewPanel(QWidget):
         )
 
     def is_dirty(self) -> bool:
-        """True when feature detection / similarity results are not yet saved."""
-        return bool(self._annotations_dirty)
+        """True when annotation results or alignment edits are not yet saved."""
+        return bool(self._annotations_dirty) or self.has_unsaved_msa_edits()
+
+    # -- alignment edits wait for Save ---------------------------------------
+    def has_unsaved_msa_edits(self) -> bool:
+        """MSA residues / rows / names edited here but not written to the FASTA."""
+        return bool(self.__dict__.get("_msa_rows_dirty", False))
+
+    def _current_msa_rows(self) -> dict[str, str]:
+        return dict(zip(self._record_ids, self._bars.msa_sequences()))
+
+    def _remember_msa_saved_state(self) -> None:
+        """The FASTA on disk now matches what is shown (after load or Save)."""
+        self._msa_saved_rows = (
+            self._current_msa_rows() if self._bars.is_msa_mode() else None
+        )
+        self.__dict__["_msa_rows_dirty"] = False
+        self._sync_save_marker()
+
+    def _note_msa_rows_edited(self) -> None:
+        """After an edit or undo: unsaved unless the rows match the saved file."""
+        saved = self.__dict__.get("_msa_saved_rows")
+        dirty = (
+            saved is not None
+            and self._bars.is_msa_mode()
+            and self._current_msa_rows() != saved
+        )
+        self.__dict__["_msa_rows_dirty"] = bool(dirty)
+        self._sync_save_marker()
+
+    def _write_msa_rows(self) -> bool:
+        """Write the edited alignment to its FASTA. False (with a message) on error."""
+        try:
+            write_aligned_fasta_rows(
+                self._path, list(self._record_ids), list(self._bars.msa_sequences())
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self, "Save", f"Could not save the alignment:\n{exc}"
+            )
+            return False
+        self._fasta_seq_cache = None
+        self._remember_msa_saved_state()
+        return True
+
+    def ensure_msa_saved(self, action: str) -> bool:
+        """Before a tool reads the FASTA from disk: Save and Continue / Cancel."""
+        if not self.has_unsaved_msa_edits():
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(action)
+        box.setText(f'Save your alignment edits to "{self._path.name}" first?')
+        box.setInformativeText(
+            f"{action} reads the file from disk, which does not have your "
+            "latest edits yet."
+        )
+        save = box.addButton("Save and Continue", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save)
+        box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is not save:
+            return False
+        self._save_overview_annotations()
+        return not self.has_unsaved_msa_edits()
 
     # Every write of the flag also refreshes "Save •" on the rail.
     @property
@@ -9033,6 +9117,9 @@ class MultiSequenceOverviewPanel(QWidget):
 
     def discard_annotation_changes(self) -> None:
         """Don't Save at the leave-file prompt; the file reloads from JSON next time."""
+        if self.has_unsaved_msa_edits():
+            # Back to the alignment on disk.
+            self.load_path(self._path, msa_mode=True)
         self._annotations_dirty = False
 
     def _sync_save_marker(self) -> None:
@@ -9043,18 +9130,30 @@ class MultiSequenceOverviewPanel(QWidget):
         try:
             dirty = self.is_dirty()
             button.setText("Save \u2022" if dirty else "Save")
-            button.setToolTip(
-                "Unsaved annotation changes. Save writes them to the "
-                ".seqmap_RV.json next to the FASTA."
-                if dirty
-                else "Save annotations to the .seqmap_RV.json next to the FASTA."
-            )
+            if self.has_unsaved_msa_edits():
+                tip = (
+                    "Unsaved alignment edits. Save writes the alignment to "
+                    f"{self._path.name} and its annotations to the .seqmap_RV.json."
+                )
+            elif dirty:
+                tip = (
+                    "Unsaved annotation changes. Save writes them to the "
+                    ".seqmap_RV.json next to the FASTA."
+                )
+            else:
+                tip = "Save annotations to the .seqmap_RV.json next to the FASTA."
+            button.setToolTip(tip)
         except RuntimeError:
             return
 
     def _save_overview_annotations(self) -> None:
         if not self._record_ids:
             return
+        saved_msa = False
+        if self.has_unsaved_msa_edits():
+            if not self._write_msa_rows():
+                return
+            saved_msa = True
         try:
             json_path, _gff = save_annotations_multi(
                 self._path,
@@ -9065,8 +9164,18 @@ class MultiSequenceOverviewPanel(QWidget):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Save annotations", str(exc))
             return
+        self.__dict__.pop("_annotations_deferred", None)
         self._annotations_dirty = False
         count = sum(len(v) for v in self._features.values())
+        if saved_msa:
+            self.statusMessage.emit(
+                f"Saved the alignment to {self._path.name} and {count:,} "
+                "annotation(s)."
+            )
+            self.annotationsSaved.emit(self._path)
+            if _gff is not None:
+                self.annotationsSaved.emit(_gff)
+            return
         noun = "annotation" if count == 1 else "annotations"
         if _gff is not None:
             self.statusMessage.emit(
@@ -9098,6 +9207,9 @@ class MultiSequenceOverviewPanel(QWidget):
         else:
             self.clear_blast_coverage(delete_file=False)
         self._path = new_path
+        self._msa_saved_rows = None
+        self.__dict__["_msa_rows_dirty"] = False
+        self.__dict__.pop("_annotations_deferred", None)
         self.clear_find_hits()  # hits belong to the previous file
         self._fasta_seq_cache = None
         use_msa = bool(msa_mode) if msa_mode is not None else is_aligned_fasta(self._path)
@@ -9251,6 +9363,7 @@ class MultiSequenceOverviewPanel(QWidget):
         # Apply saved sort after rows are loaded (original order until then).
         self._bars.sort_rows(self._rail.sequence_sort_mode())
         self._record_ids = list(self._bars.record_ids())
+        self._remember_msa_saved_state()
         self._restore_msa_diff_standard_from_settings()
         self._sync_annotation_kind_filters()
         self._sync_names_column()
@@ -9627,6 +9740,8 @@ class MultiSequenceOverviewPanel(QWidget):
         from repeatviewer.backends.teaid_plotter import TeaidInputError, con_generater
         from repeatviewer.job_options import ConsensusOptions, load_consensus_options
 
+        if not self.ensure_msa_saved("Consensus"):
+            return
         cons_opts = opts if opts is not None else load_consensus_options()
         if not isinstance(cons_opts, ConsensusOptions):
             cons_opts = load_consensus_options()
@@ -11684,9 +11799,7 @@ class MultiSequenceOverviewPanel(QWidget):
                 )
             new_ids = list(self._record_ids)
             new_ids[row] = new_id
-            if self._bars.is_msa_mode():
-                write_aligned_fasta_rows(self._path, new_ids, sequences)
-            else:
+            if not self._bars.is_msa_mode():
                 write_fasta_rows(self._path, new_ids, sequences)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Rename sequence", str(exc))
@@ -11726,6 +11839,14 @@ class MultiSequenceOverviewPanel(QWidget):
             self._bars.set_region_selection(keep_region[0], keep_region[1])
         self._sync_names_column()
         self._update_scale()
+        if self._bars.is_msa_mode():
+            # Alignment edits wait for Save; the rename goes with them.
+            self._note_msa_rows_edited()
+            self._annotations_dirty = True
+            self.statusMessage.emit(
+                f"Renamed “{old_id}” → “{new_id}”. Not saved yet · Save writes it."
+            )
+            return
         try:
             json_path, _gff = save_annotations_multi(
                 self._path,
@@ -11881,6 +12002,25 @@ class MultiSequenceOverviewPanel(QWidget):
         chosen_start, chosen_end, name, reverse = dialog.values()
         from repeatviewer.backends.dotplot import reverse_complement
 
+        if self.is_msa_mode() and not without_gaps:
+            gapped = 0
+            try:
+                for rid in targets:
+                    seq = self._sequence_text_for_id(rid)
+                    a = max(1, min(int(chosen_start), len(seq)))
+                    b = max(1, min(int(chosen_end), len(seq)))
+                    if b < a:
+                        a, b = b, a
+                    if _has_alignment_gap(seq[a - 1 : b]):
+                        gapped += 1
+            except (OSError, ValueError):
+                gapped = 0
+            if gapped:
+                choice = ask_extract_gaps(self, title, gapped, len(targets))
+                if choice is None:
+                    return
+                without_gaps = choice == "strip"
+
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
         out_path = self._output_folder() / f"{safe}.fasta"
         if out_path.exists():
@@ -11945,6 +12085,24 @@ class MultiSequenceOverviewPanel(QWidget):
                 "Select one or more sequences, then Extract.",
             )
             return
+        if not self.ensure_msa_saved("Extract Sequence"):
+            return
+
+        if self.is_msa_mode() and not without_gaps:
+            gapped = 0
+            try:
+                for rid in ids:
+                    if _has_alignment_gap(self._sequence_text_for_id(rid)):
+                        gapped += 1
+            except (OSError, ValueError):
+                gapped = 0
+            if gapped:
+                choice = ask_extract_gaps(self, title, gapped, len(ids))
+                if choice is None:
+                    return
+                if choice == "strip":
+                    without_gaps = True
+                    title = "Extract Sequence without gap"
 
         out_dir = self._output_folder()
         if self.is_msa_mode() and len(ids) == 1:

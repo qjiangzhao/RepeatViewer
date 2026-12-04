@@ -530,6 +530,25 @@ class PreviewSplitWindow(QWidget):
         """Stop deferred sync/open work before the widget is destroyed."""
         self._closed = True
 
+    def confirm_close(self) -> bool:
+        """Unsaved edits made in either pane: Save / Don't Save / Cancel per pane."""
+        for pane in (self._left, self._right):
+            tabs = getattr(pane, "_tabs", None)
+            if tabs is None:
+                continue
+            try:
+                if not tabs.confirm_close_pages(tabs.unsaved_pages()):
+                    return False
+            except RuntimeError:
+                continue
+        return True
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self._floating and not self._closed and not self.confirm_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def open_path(self, path: Path, *, fasta_tab: int = -1) -> None:
         """Load the same file into both panes (file-list click while split)."""
         if self._closed:

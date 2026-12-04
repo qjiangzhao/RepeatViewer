@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -15,10 +15,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QDockWidget,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMainWindow,
     QMenu,
     QPushButton,
     QSizePolicy,
@@ -64,6 +66,108 @@ _MULTI_FASTA_DEFAULT_TAB_CHOICES: tuple[tuple[str, DefaultFastaPreviewTab], ...]
     ("Overview", DefaultFastaPreviewTab.ANNOTATION),
     ("Dotplot (Self)", DefaultFastaPreviewTab.DOTPLOT),
 )
+
+
+DETACH_WINDOW_TEXT = "Detach window"
+DOCK_BACK_WINDOW_TEXT = "Put back in main window"
+
+
+def _host_preview_dock(widget: QWidget | None) -> QDockWidget | None:
+    """The dock panel (main-window Preview) that holds *widget*, if any."""
+    current = widget
+    while current is not None:
+        if isinstance(current, QDockWidget):
+            return current
+        current = current.parentWidget()
+    return None
+
+
+def detach_preview_dock(dock: QDockWidget) -> None:
+    """Pop the Preview panel out into its own window, slightly offset."""
+    if dock.isFloating():
+        return
+    top_left = dock.mapToGlobal(QPoint(0, 0)) + QPoint(40, 40)
+    size = dock.size()
+    dock.setFloating(True)
+    rect = QRect(top_left, size)
+    screen = dock.screen() or QGuiApplication.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        rect.setWidth(min(rect.width(), avail.width()))
+        rect.setHeight(min(rect.height(), avail.height()))
+        if rect.right() > avail.right():
+            rect.moveRight(avail.right())
+        if rect.bottom() > avail.bottom():
+            rect.moveBottom(avail.bottom())
+        if rect.left() < avail.left():
+            rect.moveLeft(avail.left())
+        if rect.top() < avail.top():
+            rect.moveTop(avail.top())
+    dock.setGeometry(rect)
+    dock.show()
+    dock.raise_()
+    dock.activateWindow()
+
+
+def dock_back_preview_dock(dock: QDockWidget) -> None:
+    """Put a detached Preview panel back into the main window."""
+    if not dock.isFloating():
+        return
+    dock.setFloating(False)
+    if dock.isFloating():
+        # No remembered dock slot (e.g. app restarted detached): re-add it.
+        main = dock.parentWidget()
+        while main is not None and not isinstance(main, QMainWindow):
+            main = main.parentWidget()
+        if main is not None:
+            main.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+    dock.show()
+    window = dock.window()
+    if window is not None:
+        window.raise_()
+        window.activateWindow()
+
+
+def _add_detach_window_action(menu: QMenu, owner: QWidget) -> QAction:
+    """Actions → Detach window / Put back in main window for the Preview dock.
+
+    Hidden when the bar is not inside a dock panel (Duplicate windows).
+    """
+    action = QAction(DETACH_WINDOW_TEXT, menu)
+
+    def _sync() -> None:
+        dock = _host_preview_dock(owner)
+        floatable = dock is not None and bool(
+            dock.features() & QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+        action.setVisible(floatable)
+        if not floatable:
+            return
+        if dock.isFloating():
+            action.setText(DOCK_BACK_WINDOW_TEXT)
+            action.setToolTip("Dock Preview back into the RepeatViewer main window.")
+        else:
+            action.setText(DETACH_WINDOW_TEXT)
+            action.setToolTip(
+                "Move Preview out of the main window into its own window. "
+                "Choose Actions \u2192 Put back in main window to dock it again."
+            )
+
+    def _toggle() -> None:
+        dock = _host_preview_dock(owner)
+        if dock is None:
+            return
+        # Let the menu close before the dock is re-parented.
+        if dock.isFloating():
+            QTimer.singleShot(0, lambda d=dock: dock_back_preview_dock(d))
+        else:
+            QTimer.singleShot(0, lambda d=dock: detach_preview_dock(d))
+
+    menu.aboutToShow.connect(_sync)
+    action.triggered.connect(_toggle)
+    menu.addAction(action)
+    _sync()
+    return action
 
 
 def _add_default_fasta_tab_menu(parent_menu: QMenu) -> QAction:
@@ -661,6 +765,7 @@ class PreviewZoomBar(QWidget):
         )
         self._duplicate_action.triggered.connect(self.duplicate_window_requested.emit)
         self._actions_menu.addAction(self._duplicate_action)
+        self._detach_action = _add_detach_window_action(self._actions_menu, self)
         self._split_action = QAction("Split window", self._actions_menu)
         self._split_action.setCheckable(True)
         self._split_action.setToolTip(
@@ -695,9 +800,13 @@ class PreviewZoomBar(QWidget):
         action = getattr(self, "_split_action", None)
         if action is None:
             return
-        action.blockSignals(True)
-        action.setChecked(bool(checked))
-        action.blockSignals(False)
+        try:
+            action.blockSignals(True)
+            action.setChecked(bool(checked))
+            action.blockSignals(False)
+        except RuntimeError:
+            # The menu action is already deleted (window teardown).
+            self._split_action = None
 
     def set_chrome_mode(self, mode: str) -> None:
         """Configure title-bar chrome for the active preview kind.
@@ -1139,6 +1248,7 @@ class AnnotationZoomBar(QWidget):
         )
         self._duplicate_action.triggered.connect(self.duplicate_window_requested.emit)
         self._actions_menu.addAction(self._duplicate_action)
+        self._detach_action = _add_detach_window_action(self._actions_menu, self)
         self._split_action = QAction("Split window", self._actions_menu)
         self._split_action.setCheckable(True)
         self._split_action.setToolTip(
@@ -1196,9 +1306,13 @@ class AnnotationZoomBar(QWidget):
         action = getattr(self, "_split_action", None)
         if action is None:
             return
-        action.blockSignals(True)
-        action.setChecked(bool(checked))
-        action.blockSignals(False)
+        try:
+            action.blockSignals(True)
+            action.setChecked(bool(checked))
+            action.blockSignals(False)
+        except RuntimeError:
+            # The menu action is already deleted (window teardown).
+            self._split_action = None
 
     def set_msa_mode(self, enabled: bool) -> None:
         """Show alignment-only actions only for a genuine aligned MSA."""

@@ -3771,6 +3771,10 @@ class MainWindow(
         ):
             event.ignore()
             return
+        # Split View panes and Duplicate windows hold their own unsaved edits.
+        if self._preview_tabs is not None and not self._preview_tabs.confirm_close_split_views():
+            event.ignore()
+            return
         # The Primers and Probes workspace can hold unsaved annotation edits too.
         workspace_of = getattr(self, "_primers_workspace", None)
         workspace = workspace_of() if workspace_of is not None else None
@@ -14865,6 +14869,24 @@ class MainWindow(
         self._ensure_preview_visible()
         QTimer.singleShot(0, self._ensure_preview_visible)
 
+    def _confirm_msa_saved_for_job(self, paths: list[Path], job_title: str) -> bool:
+        """A tool reads these files from disk: save unsaved alignment edits first."""
+        tabs = self._preview_tabs
+        if tabs is None or not paths:
+            return True
+        keys = set()
+        for p in paths:
+            try:
+                keys.add(str(Path(p).expanduser().resolve()))
+            except (OSError, TypeError):
+                continue
+        for page in tabs.unsaved_pages():
+            if str(page.path) not in keys or not page.has_unsaved_msa_edits():
+                continue
+            if not page.ensure_msa_saved(job_title or "This tool"):
+                return False
+        return True
+
     def _confirm_unsaved_text_for(self, paths: list[Path]) -> bool:
         """Before a file is renamed or moved: Save / Don't Save / Cancel its unsaved edits."""
         tabs = self._preview_tabs
@@ -15077,7 +15099,15 @@ class MainWindow(
         )
         if not ok or not new_name.strip() or new_name.strip() == folder.name:
             return
-        target = folder.parent / new_name.strip()
+        new_name = new_name.strip()
+        if " " in new_name:
+            from repeatviewer.views.create_folder_dialog import ask_about_spaces_in_name
+
+            chosen = ask_about_spaces_in_name(self, new_name, title="Rename folder")
+            if chosen is None or chosen == folder.name:
+                return
+            new_name = chosen
+        target = folder.parent / new_name
         if target.exists():
             QMessageBox.warning(self, "Rename failed", f"Already exists:\n{target}")
             return
@@ -18113,6 +18143,9 @@ class MainWindow(
                 "Wait for the current job to finish before starting another. "
                 "You can still browse folders and preview files while it runs.",
             )
+            return
+
+        if not self._confirm_msa_saved_for_job(list(source_files or []), job_title):
             return
 
         self._ensure_genome_paths_without_spaces()

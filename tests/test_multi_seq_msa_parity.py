@@ -1781,7 +1781,12 @@ def test_type_letter_replaces_msa_selection(
     assert panel._features["s1"][0].start == 9
     # Selection kept so the user can type again.
     assert panel._bars.region_selection() == (3, 5)
+    # Edits wait for Save: the file is unchanged and Save is marked.
+    assert fasta.read_text(encoding="utf-8").count("ACNNNCGTAC") == 0
+    assert panel.has_unsaved_msa_edits() and panel.is_dirty()
+    panel._save_overview_annotations()
     assert fasta.read_text(encoding="utf-8").count("ACNNNCGTAC") == 2
+    assert not panel.has_unsaved_msa_edits()
 
     panel._replace_selected_msa_residues("-")
     qapp.processEvents()

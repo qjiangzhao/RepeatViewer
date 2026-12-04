@@ -277,8 +277,12 @@ def test_without_gaps_strips_gaps_when_the_input_was_an_alignment(tmp_path):
     assert aligned.records == [("D", "--GTACGTAA")]
 
 
-def test_extract_from_tree_alignment_saves_next_to_tree_without_gaps(qapp, tmp_path):
+def test_extract_from_tree_alignment_saves_next_to_tree_without_gaps(qapp, tmp_path, monkeypatch):
+    from repeatviewer.widgets import multi_sequence_overview as mso
     from repeatviewer.widgets.preview_tabs import PreviewTabWidget
+
+    # Plain Extract on gapped rows asks Remove Gaps / Keep Gaps: keep them here.
+    monkeypatch.setattr(mso, "ask_extract_gaps", lambda *a, **k: "keep")
 
     tree = _run(tmp_path)
     details = tmp_path / "sat.fa_tree_details"
@@ -346,7 +350,11 @@ def test_deleting_sequences_asks_first_and_names_the_tree(qapp, tmp_path, monkey
     assert asked == [(2, tree)] and aln.read_text().count(">") == 6
     answer[0] = True
     overview._delete_selected_msa_rows(hard_delete=True)          # Delete
+    assert aln.read_text().count(">") == 6                        # held until Save
+    assert overview.has_unsaved_msa_edits()
+    overview._save_overview_annotations()                         # Save
     assert aln.read_text().count(">") == 4
+    assert not overview.has_unsaved_msa_edits()
 
 
 def test_manual_sequences_win_over_search(tmp_path):

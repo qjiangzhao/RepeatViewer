@@ -875,10 +875,14 @@ def test_msa_overview_rename_sequence_writes_fasta(
         return_value=("newName", True),
     ):
         panel._rename_selected_sequence()
+    assert panel.record_ids()[0] == "newName"
+    # MSA rename waits for Save, like other alignment edits.
+    assert ">oldName\n" in path.read_text()
+    assert panel.has_unsaved_msa_edits()
+    panel._save_overview_annotations()
     text = path.read_text()
     assert ">newName\n" in text
     assert ">oldName\n" not in text
-    assert panel.record_ids()[0] == "newName"
     panel.close()
 
 

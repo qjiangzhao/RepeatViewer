@@ -146,6 +146,19 @@ class PreviewDuplicateWindow(QWidget):
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         return QSize(320, 240)
 
+    def confirm_close(self) -> bool:
+        """Unsaved edits made in this window: Save / Don't Save / Cancel."""
+        try:
+            return self._tabs.confirm_close_pages(self._tabs.unsaved_pages())
+        except RuntimeError:
+            return True
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if not self.confirm_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     @staticmethod
     def _snapshot_source_features(source: FilePreviewPage) -> dict | None:
         overview = getattr(source, "_annotation_overview", None)
