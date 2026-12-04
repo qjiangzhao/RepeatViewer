@@ -31,6 +31,8 @@ KeySpec = Union[str, QKeySequence.StandardKey, Qt.Key]
 # Delete the selected files: ⌘⌫ on macOS, Ctrl+Backspace elsewhere. Lives on
 # Edit > Delete. Plain Del / Backspace also work while the Files panel has focus.
 DELETE_FILES_KEY = "Ctrl+Backspace"
+# File > Search Files…: search all workspace folders (⇧⌘F on macOS).
+FIND_FILES_KEY = "Ctrl+Shift+F"
 # Help > Keyboard Shortcuts itself (⌘/ on macOS).
 SHOW_SHORTCUTS_KEY = "Ctrl+/"
 # Preview side panel tabs: Display, Annotation, Find (⌘1 / ⌘2 / ⌘3 on macOS).
@@ -38,6 +40,30 @@ RAIL_TAB_KEYS = ("Ctrl+1", "Ctrl+2", "Ctrl+3")
 # Flip between Display and Annotation: Control+Tab on macOS (Qt "Meta" is the
 # Control key there; ⌘Tab belongs to the system), Ctrl+Tab elsewhere.
 RAIL_FLIP_TAB_KEY = "Meta+Tab" if IS_MAC else "Ctrl+Tab"
+# Multi-sequence / MSA view in the Preview panel (right-click menu items).
+# Copy (⌘C) and Rename (F2) reuse the Edit-menu keys.
+SEQ_COPY_UNGAPPED_KEY = "Ctrl+Alt+C"  # ⌥⌘C
+SEQ_EXTRACT_KEY = "Ctrl+E"  # ⌘E
+SEQ_EXTRACT_UNGAPPED_KEY = "Ctrl+Alt+E"  # ⌥⌘E
+
+
+def fill_gaps_key() -> str:
+    """Shift + the plain delete key: fill the MSA selection with gaps (⇧⌫ / Shift+Del)."""
+    return "Shift+Backspace" if IS_MAC else "Shift+Delete"
+
+
+def event_matches(event, spec: KeySpec) -> bool:
+    """True when the key event is exactly ``spec`` (modifiers included)."""
+    if isinstance(spec, QKeySequence.StandardKey):
+        return bool(event.matches(spec))
+    mods = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+    for seq in key_sequences(spec):
+        if seq.count() != 1:
+            continue
+        combo = seq[0]
+        if combo.key() == Qt.Key(event.key()) and combo.keyboardModifiers() == mods:
+            return True
+    return False
 
 
 def panel_delete_key() -> str:
@@ -111,6 +137,7 @@ def shortcut_sections() -> list[tuple[str, list[tuple[str, list[KeySpec]]]]]:
             [
                 ("Add a folder to the Folders panel", ["Ctrl+Shift+O"]),
                 ("New folder", ["Ctrl+Shift+N"]),
+                ("Search files and folders in all workspace folders", [FIND_FILES_KEY]),
                 ("Manage Database", ["Ctrl+Shift+G"]),
                 ("Settings", [std.Preferences]),
                 ("Quit", ["Ctrl+Q"]),
@@ -134,7 +161,7 @@ def shortcut_sections() -> list[tuple[str, list[tuple[str, list[KeySpec]]]]]:
             ],
         ),
         (
-            "Files and folders",
+            "Files and folders panel",
             [
                 ("Delete the selected files", [DELETE_FILES_KEY, delete_key]),
                 ("Refresh the current folder", refresh),
@@ -142,20 +169,37 @@ def shortcut_sections() -> list[tuple[str, list[tuple[str, list[KeySpec]]]]]:
             ],
         ),
         (
-            "Preview",
+            "Preview panel",
             [
-                ("Save edited text", [std.Save]),
-                ("Delete the selected annotation features or sequences", [delete_key]),
+                ("Save edited text, alignment or annotations", [std.Save]),
+                ("Delete the selected annotation features", [delete_key]),
                 ("Undo deleting features (Restore)", [std.Undo]),
-                ("Select all sequences", [std.SelectAll]),
                 ("Grow or shrink the selection edge", ["Shift+Left", "Shift+Right"]),
                 ("Clear the selection", ["Esc"]),
                 ("Side panel: Display tab", [RAIL_TAB_KEYS[0]]),
                 ("Side panel: Annotation tab", [RAIL_TAB_KEYS[1]]),
                 ("Side panel: Find tab", [RAIL_TAB_KEYS[2]]),
                 ("Side panel: switch between Display and Annotation", [RAIL_FLIP_TAB_KEY]),
+            ],
+        ),
+        (
+            "Preview panel: MSA and multi-sequence view",
+            [
+                ("Select all sequences", [std.SelectAll]),
+                ("Delete the selected sequences, region or columns", [delete_key]),
+                ("Replace with Gaps - (selected sequences, region or columns; MSA)",
+                 [fill_gaps_key()]),
                 ("Type a base (A, C, G, T, N…) or a gap to replace the selected MSA region",
                  ["A", Qt.Key.Key_Minus]),
+                ("Undo the last alignment edit", [std.Undo]),
+                ("Copy the selected sequences or region", [std.Copy]),
+                ("Copy without gaps (MSA)", [SEQ_COPY_UNGAPPED_KEY]),
+                ("Extract the selected sequences or region to a new file", [SEQ_EXTRACT_KEY]),
+                ("Extract without gaps (MSA)", [SEQ_EXTRACT_UNGAPPED_KEY]),
+                ("Rename the selected sequence", [Qt.Key.Key_F2]),
+                ("Grow or shrink the selected columns", ["Shift+Left", "Shift+Right"]),
+                ("Clear the selection", ["Esc"]),
+                ("Save the alignment (edits wait for Save)", [std.Save]),
             ],
         ),
         (

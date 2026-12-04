@@ -1,4 +1,5 @@
-"""Extract genome sequences for the features of a GFF3, GTF, or BED file.
+"""Extract genome sequences for the features of a GFF3, GTF or BED file, or
+for the hits in BLAST output (any ``-outfmt``; see blast_hit_subjects.py).
 
 Qt-free. Works like ``bedtools getfasta`` / ``gffread -w``, without either
 binary: the genome is read through the app's samtools-compatible FASTA index
@@ -8,7 +9,9 @@ are reverse-complemented with Biopython (IUPAC codes and case are kept).
 
 Coordinates: GFF/GTF are 1-based inclusive; BED is 0-based half-open and is
 converted on read. Flanks are strand aware: on the minus strand, "upstream"
-is to the right of the feature.
+is to the right of the feature. A BLAST hit is the aligned part of the
+subject (``sstart``..``send``; minus strand when ``sstart > send``), or with
+``whole_sequences`` the whole subject sequence.
 """
 
 from __future__ import annotations
@@ -24,13 +27,20 @@ from Bio.Seq import Seq
 
 from repeatviewer.backends import large_fasta
 from repeatviewer.backends.large_fasta import FaiEntry, FastaIndex, LargeFastaError
+from repeatviewer.backends.blast_hit_subjects import (
+    BlastOutputError,
+    iter_blast_hits,
+    looks_like_blast_output,
+)
 
 FORMAT_GFF = "gff"
 FORMAT_GTF = "gtf"
 FORMAT_BED = "bed"
+FORMAT_BLAST = "blast"
 
 #: Feature type shown for BED rows (BED has no type column).
 BED_TYPE = "BED interval"
+BLAST_HIT_TYPE = "BLAST hit"
 
 #: "Name sequences by" choices that are not attribute keys.
 NAME_AUTO = "Auto"
@@ -101,9 +111,9 @@ def _strip_gz(name: str) -> str:
 
 
 def is_extractable_annotation(path: Path) -> bool:
-    """True for GFF/GFF3/GTF/BED files (optionally ``.gz``)."""
+    """True for GFF/GFF3/GTF/BED files (optionally ``.gz``) and BLAST output."""
     name = _strip_gz(Path(path).name.lower())
-    return name.endswith(_ANNOTATION_SUFFIXES)
+    return name.endswith(_ANNOTATION_SUFFIXES) or looks_like_blast_output(Path(path))
 
 
 def annotation_format(path: Path) -> str:
@@ -112,6 +122,8 @@ def annotation_format(path: Path) -> str:
         return FORMAT_BED
     if name.endswith(".gtf"):
         return FORMAT_GTF
+    if not name.endswith(_ANNOTATION_SUFFIXES) and looks_like_blast_output(Path(path)):
+        return FORMAT_BLAST
     return FORMAT_GFF
 
 
@@ -190,6 +202,20 @@ def iter_features(path: Path, fmt: str | None = None) -> Iterator[Feature]:
     """Stream the features of a GFF3, GTF or BED file."""
     path = Path(path)
     fmt = fmt or annotation_format(path)
+    if fmt == FORMAT_BLAST:
+        try:
+            for hit in iter_blast_hits(path):
+                attrs = {"query": hit.query}
+                for key in ("evalue", "bitscore", "pident"):
+                    value = getattr(hit, key)
+                    if value != "":
+                        attrs[key] = value
+                yield Feature(seqid=hit.subject, feature_type=BLAST_HIT_TYPE,
+                              start=hit.start, end=hit.end, strand=hit.strand,
+                              attributes=attrs)
+        except BlastOutputError as exc:
+            raise AnnotationExtractError(str(exc)) from exc
+        return
     with _open_text(path) as handle:
         for line in handle:
             if fmt != FORMAT_BED and line.startswith("##FASTA"):
@@ -251,6 +277,8 @@ class AnnotationSummary:
     attribute_keys: list[str] = field(default_factory=list)
     seqids: list[str] = field(default_factory=list)
     has_parts: bool = False  # Parent / transcript_id / BED12 blocks seen
+    #: BLAST output: hits carry subject positions (not SAM / text -outfmt 1-4).
+    has_coordinates: bool = True
 
     def sorted_types(self) -> list[tuple[str, int]]:
         return sorted(self.type_counts.items(), key=lambda kv: kv[0].lower())
@@ -265,8 +293,11 @@ def scan_annotation(path: Path, cancel: CancelFn | None = None) -> AnnotationSum
     summary = AnnotationSummary(path=path, fmt=fmt)
     keys: dict[str, None] = {}
     seqids: dict[str, None] = {}
+    with_coords = 0
     try:
         for n, feat in enumerate(iter_features(path, fmt)):
+            if feat.start > 0:
+                with_coords += 1
             if cancel is not None and n % 50_000 == 0 and cancel():
                 raise ExtractCancelled()
             summary.feature_count += 1
@@ -281,12 +312,17 @@ def scan_annotation(path: Path, cancel: CancelFn | None = None) -> AnnotationSum
     except (OSError, EOFError, gzip.BadGzipFile) as exc:
         raise AnnotationExtractError(f"Could not read {path.name}: {exc}") from exc
     if not summary.feature_count:
+        if fmt == FORMAT_BLAST:
+            raise AnnotationExtractError(f"No BLAST hits found in {path.name}.")
         raise AnnotationExtractError(
             f"No features found in {path.name}. Is it a tab-separated "
             f"{'BED' if fmt == FORMAT_BED else 'GFF/GTF'} file?"
         )
     summary.attribute_keys = list(keys)
     summary.seqids = list(seqids)
+    summary.has_coordinates = with_coords > 0
+    if fmt == FORMAT_BLAST:
+        summary.has_parts = False
     return summary
 
 
@@ -313,6 +349,9 @@ class ExtractOptions:
     #: Attribute used for the FASTA name (``NAME_AUTO`` / ``NAME_LOCATION``).
     name_key: str = NAME_AUTO
     line_width: int = 60
+    #: BLAST input: write each hit subject's whole sequence once (named as in
+    #: the FASTA) instead of the hit regions.
+    whole_sequences: bool = False
 
 
 def parse_filter_values(text: str) -> tuple[str, ...]:
@@ -334,7 +373,8 @@ def _passes(feat: Feature, opts: ExtractOptions) -> bool:
     return True
 
 
-_AUTO_SINGLE = ("ID", "Name", "transcript_id", "gene_id", "name", "locus_tag", "gene")
+_AUTO_SINGLE = ("ID", "Name", "transcript_id", "gene_id", "name", "locus_tag", "gene",
+                "query")
 _AUTO_GROUP = ("transcript_id", "Parent", "ID", "Name", "gene_id", "name")
 
 
@@ -380,10 +420,20 @@ def select_items(path: Path, fmt: str, opts: ExtractOptions,
     """The features to write, in file order (joined pieces grouped)."""
     items: list[_Item] = []
     groups: dict[tuple[str, str], _Item] = {}
+    whole: dict[str, None] = {}
+    no_coords = 0
     for n, feat in enumerate(iter_features(path, fmt)):
         if cancel is not None and n % 50_000 == 0 and cancel():
             raise ExtractCancelled()
         if not _passes(feat, opts):
+            continue
+        if opts.whole_sequences:
+            if feat.seqid not in whole:
+                whole[feat.seqid] = None
+                items.append(_Item(feat.seqid, "+", [], feat.feature_type, feat.seqid))
+            continue
+        if feat.start <= 0:
+            no_coords += 1
             continue
         if opts.join_parts:
             if feat.blocks:  # BED12: the blocks of this one line
@@ -405,6 +455,11 @@ def select_items(path: Path, fmt: str, opts: ExtractOptions,
                 continue
         items.append(_Item(feat.seqid, feat.strand, [(feat.start, feat.end)],
                            feat.feature_type, _feature_name(feat, opts.name_key)))
+    if not items and no_coords:
+        raise AnnotationExtractError(
+            f"{Path(path).name} has no subject positions (SAM, text report -outfmt 1-4, "
+            "or a table without sstart/send columns). Choose Whole subject sequences."
+        )
     for item in items:
         if len(item.parts) > 1:
             item.parts.sort()
@@ -438,10 +493,18 @@ class _DictIndex(FastaIndex):
         found = self._by_name.get(seqid)
         if found is not None:
             return found
+        # BLAST SAM without parsed ids: Subject_N (1-based) / BL_ORD_ID:N (0-based).
+        match = _ORDINAL.match(seqid)
+        if match:
+            i = int(match.group(1)) - 1 if match.group(1) else int(match.group(2))
+            return self.entries[i] if 0 <= i < len(self.entries) else None
         # Common naming mismatch between annotation and genome: chr1 vs 1.
         if seqid.lower().startswith("chr"):
             return self._by_name.get(seqid[3:])
         return self._by_name.get(f"chr{seqid}")
+
+
+_ORDINAL = re.compile(r"^(?:Subject_(\d+)|BL_ORD_ID:(\d+))$")
 
 
 @dataclass
@@ -525,7 +588,8 @@ def extract_annotation_sequences(
 
         def _pos(item: _Item) -> tuple[int, int]:
             entry = index.lookup(item.seqid)
-            return (order.get(entry.name, -1) if entry else -1, item.parts[0][0])
+            return (order.get(entry.name, -1) if entry else -1,
+                    item.parts[0][0] if item.parts else 0)
 
         items.sort(key=_pos)
 
@@ -547,6 +611,17 @@ def extract_annotation_sequences(
                     result.missing_seqids[item.seqid] = (
                         result.missing_seqids.get(item.seqid, 0) + 1
                     )
+                    continue
+                if opts.whole_sequences:
+                    # The whole subject, named as in the FASTA (once each).
+                    if entry.name in used:
+                        continue
+                    used[entry.name] = 1
+                    seq = large_fasta.fetch(index, entry.name, 1, entry.length, handle=fh)
+                    out.write(f">{entry.name}\n")
+                    out.write(_wrap(seq, opts.line_width))
+                    result.written += 1
+                    result.total_bases += len(seq)
                     continue
                 if any(e > entry.length for _, e in item.parts) and not (
                     opts.upstream or opts.downstream
@@ -617,10 +692,17 @@ def extract_annotation_sequences(
 
 
 def default_output_name(annotation: Path, opts: ExtractOptions) -> str:
-    """``<annotation stem>_<types>.fa``, e.g. ``genes_CDS.fa``."""
+    """``<annotation stem>_<types>.fa``, e.g. ``genes_CDS.fa``.
+
+    BLAST input: ``<stem>_hits.fa`` or ``<stem>_subjects.fa``.
+    """
     stem = _strip_gz(Path(annotation).name)
     stem = stem.rsplit(".", 1)[0] if "." in stem else stem
-    if opts.feature_types and len(opts.feature_types) <= 2:
+    if annotation_format(Path(annotation)) == FORMAT_BLAST:
+        if opts.whole_sequences:
+            return re.sub(r"[^\w.\-]+", "_", stem) + "_subjects.fa"
+        stem += "_hits"
+    elif opts.feature_types and len(opts.feature_types) <= 2:
         stem += "_" + "_".join(sorted(opts.feature_types)).replace(" ", "_")
     if opts.join_parts:
         stem += "_joined"

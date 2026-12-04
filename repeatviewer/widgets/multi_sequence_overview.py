@@ -34,6 +34,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QImage,
     QKeyEvent,
+    QKeySequence,
     QNativeGestureEvent,
     QPageSize,
     QPainter,
@@ -728,6 +729,25 @@ class _NameMagnifier(QLabel):
             self.hide()
 
 
+def _overview_panel_of(widget):
+    """The MultiSequenceOverviewPanel that holds ``widget``, if any."""
+    node = widget
+    while node is not None:
+        if isinstance(node, MultiSequenceOverviewPanel):
+            return node
+        node = node.parentWidget()
+    return None
+
+
+def _handled_by_overview_panel(widget, event) -> bool:
+    """Copy / Extract / Rename keys shared by every part of the overview."""
+    panel = _overview_panel_of(widget)
+    if panel is None or not panel.handle_shortcut_key(event):
+        return False
+    event.accept()
+    return True
+
+
 class _NamesColumn(QWidget):
     """Sequence names; row geometry matches the tracks canvas exactly."""
 
@@ -1050,6 +1070,8 @@ class _NamesColumn(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         from PySide6.QtGui import QKeySequence
 
+        if _handled_by_overview_panel(self, event):
+            return
         if event.matches(QKeySequence.StandardKey.SelectAll) or (
             event.key() == Qt.Key.Key_A
             and event.modifiers()
@@ -4416,6 +4438,8 @@ class _BarsCanvas(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         from PySide6.QtGui import QKeySequence
 
+        if _handled_by_overview_panel(self, event):
+            return
         if event.key() == Qt.Key.Key_Escape:
             cleared = False
             if self._region_sel is not None:
@@ -5888,6 +5912,8 @@ class _ScaleRuler(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         from PySide6.QtGui import QKeySequence
 
+        if _handled_by_overview_panel(self, event):
+            return
         bars = self._bars_canvas()
         # Same Shift+Left / Shift+Right cycle as feature / MSA column selection.
         if event.modifiers() & Qt.KeyboardModifier.ShiftModifier and event.key() in (
@@ -6893,6 +6919,8 @@ class MultiSequenceOverviewPanel(QWidget):
         self._safe_disconnect(bar.consensus_requested, self._open_consensus_dialog)
         self._safe_disconnect(bar.coverage_requested, self._run_msa_blast_coverage)
         self._safe_disconnect(bar.annotations_toggled, self._on_annotations_toggled)
+        if hasattr(bar, "save_requested"):
+            self._safe_disconnect(bar.save_requested, self._save_overview_annotations)
         self._safe_disconnect(bar.extract_requested, self._extract_selected)
         self._safe_disconnect(bar.filter_text_changed, self._on_name_filter_edited)
         self._safe_disconnect(bar.filter_return_pressed, self._on_name_filter_next)
@@ -6970,6 +6998,9 @@ class MultiSequenceOverviewPanel(QWidget):
         bar.coverage_requested.connect(self._run_msa_blast_coverage)
         bar.annotations_toggled.connect(self._on_annotations_toggled)
         bar.set_annotations_shown(not getattr(self, "_annotations_hidden", False))
+        if hasattr(bar, "save_requested"):
+            bar.save_requested.connect(self._save_overview_annotations)
+        self._sync_save_marker()
         bar.extract_requested.connect(self._extract_selected)
         bar.filter_text_changed.connect(self._on_name_filter_edited)
         bar.filter_return_pressed.connect(self._on_name_filter_next)
@@ -7371,6 +7402,12 @@ class MultiSequenceOverviewPanel(QWidget):
             pass
 
     def _sync_coverage_shim(self) -> None:
+        rail = getattr(self, "_rail", None)
+        if rail is not None and hasattr(rail, "set_blast_coverage_available"):
+            # Display → Show BLAST coverage only when there is a plot to show.
+            rail.set_blast_coverage_available(
+                bool(self._coverage_profile.coverage())
+            )
         h = int(self._coverage_profile.track_height())
         self._coverage_shim.set_track_height(h)
         self._coverage_shim.set_peak(self._coverage_profile.viewport_peak())
@@ -9298,11 +9335,11 @@ class MultiSequenceOverviewPanel(QWidget):
     def _sync_save_marker(self) -> None:
         rail = self.__dict__.get("_rail")
         button = getattr(rail, "save_btn", None) if rail is not None else None
-        if button is None:
+        bar = self.__dict__.get("_header_zoom_bar")
+        if button is None and bar is None:
             return
         try:
             dirty = self.is_dirty()
-            button.setText("Save \u2022" if dirty else "Save")
             if self.has_unsaved_msa_edits():
                 tip = (
                     "Unsaved alignment edits. Save writes the alignment to "
@@ -9315,7 +9352,13 @@ class MultiSequenceOverviewPanel(QWidget):
                 )
             else:
                 tip = "Save annotations to the .seqmap_RV.json next to the FASTA."
-            button.setToolTip(tip)
+            if button is not None:
+                button.setText("Save \u2022" if dirty else "Save")
+                button.setToolTip(tip)
+            # Save icon on the Overview toolbar (dot = unsaved).
+            set_state = getattr(bar, "set_save_state", None)
+            if callable(set_state) and getattr(bar, "_bound_overview", None) is self:
+                set_state(dirty, tip)
         except RuntimeError:
             return
 
@@ -11828,12 +11871,22 @@ class MultiSequenceOverviewPanel(QWidget):
         # Name-column / whole-sequence selection (not a regional matrix box).
         sequence_sel = bool(selected_rows) and not self._bars.is_regional_selection()
 
+        from repeatviewer.keyboard_shortcuts import (
+            SEQ_COPY_UNGAPPED_KEY,
+            SEQ_EXTRACT_KEY,
+            SEQ_EXTRACT_UNGAPPED_KEY,
+            fill_gaps_key,
+            panel_delete_key,
+            show_shortcut,
+        )
+
         add_action = menu.addAction("Add feature…")
         add_action.triggered.connect(self._on_add_feature_clicked)
 
         if sequence_sel:
             menu.addSeparator()
             rename = menu.addAction("Rename sequence")
+            show_shortcut(rename, Qt.Key.Key_F2)
             rename.setEnabled(len(selected_rows) == 1)
             rename.triggered.connect(self._rename_selected_sequence)
             if self.is_msa_mode():
@@ -11843,13 +11896,17 @@ class MultiSequenceOverviewPanel(QWidget):
 
         menu.addSeparator()
         copy_seq = menu.addAction("Copy Sequence")
+        show_shortcut(copy_seq, QKeySequence.StandardKey.Copy)
         copy_ungapped = None
         if self.is_msa_mode():
             copy_ungapped = menu.addAction("Copy Sequence without gap")
+            show_shortcut(copy_ungapped, SEQ_COPY_UNGAPPED_KEY)
         extract = menu.addAction("Extract Sequence")
+        show_shortcut(extract, SEQ_EXTRACT_KEY)
         extract_ungapped = None
         if self.is_msa_mode():
             extract_ungapped = menu.addAction("Extract Sequence without gap")
+            show_shortcut(extract_ungapped, SEQ_EXTRACT_UNGAPPED_KEY)
         if region is not None:
             start, end = region
             copy_seq.triggered.connect(
@@ -11901,8 +11958,6 @@ class MultiSequenceOverviewPanel(QWidget):
 
         menu.addSeparator()
         delete = menu.addAction("Delete")
-        from repeatviewer.keyboard_shortcuts import panel_delete_key, show_shortcut
-
         show_shortcut(delete, panel_delete_key())
         can_delete = bool(
             self._bars.selected_features()
@@ -11919,7 +11974,86 @@ class MultiSequenceOverviewPanel(QWidget):
         else:
             delete.setToolTip("Remove selected sequence(s) or feature(s).")
         delete.triggered.connect(self._on_delete_clicked)
+        if self.is_msa_mode():
+            fill = menu.addAction("Replace with Gaps -")
+            show_shortcut(fill, fill_gaps_key())
+            fill.setToolTip("Replace the selection with gaps (-), keeping the alignment length.")
+            fill.setEnabled(
+                not self._bars.selected_features()
+                and (region is not None or sequence_sel)
+            )
+            fill.triggered.connect(self._fill_selection_with_gaps)
         return menu
+
+    def _fill_selection_with_gaps(self) -> None:
+        """Menu twin of Shift+Delete: fill the MSA selection with '-'."""
+        if not self.is_msa_mode():
+            return
+        if self._bars.region_selection() is not None:
+            self._delete_selected_msa_edit(hard_delete=False)
+        elif self._bars.selected_rows() and not self._bars.is_regional_selection():
+            self._delete_selected_msa_rows(hard_delete=False)
+
+    def _has_copyable_selection(self) -> bool:
+        if self._bars.region_selection() is not None:
+            return True
+        return bool(self._bars.selected_rows()) and not self._bars.is_regional_selection()
+
+    def _copy_selection(self, *, without_gaps: bool = False) -> None:
+        region = self._bars.region_selection()
+        if region is not None:
+            self._copy_region_sequence(region[0], region[1], without_gaps=without_gaps)
+        elif self._has_copyable_selection():
+            self._copy_selected_sequences(without_gaps=without_gaps)
+
+    def _extract_selection(self, *, without_gaps: bool = False) -> None:
+        region = self._bars.region_selection()
+        if region is not None:
+            self._extract_region_sequence(region[0], region[1], without_gaps=without_gaps)
+        elif self._has_copyable_selection():
+            self._extract_selected(without_gaps=without_gaps)
+
+    def handle_shortcut_key(self, event: QKeyEvent) -> bool:
+        """Keys for the right-click items (shown beside them in the menu).
+
+        ⌘C / F2 arrive here from Edit > Copy / Rename, which pass the key on
+        to the focused widget; ⌥⌘C, ⌘E and ⌥⌘E come straight from the keyboard.
+        """
+        from repeatviewer.keyboard_shortcuts import (
+            SEQ_COPY_UNGAPPED_KEY,
+            SEQ_EXTRACT_KEY,
+            SEQ_EXTRACT_UNGAPPED_KEY,
+            event_matches,
+        )
+
+        msa = self.is_msa_mode()
+        if event_matches(event, SEQ_COPY_UNGAPPED_KEY):
+            if not (msa and self._has_copyable_selection()):
+                return False
+            self._copy_selection(without_gaps=True)
+            return True
+        if event_matches(event, SEQ_EXTRACT_UNGAPPED_KEY):
+            if not (msa and self._has_copyable_selection()):
+                return False
+            self._extract_selection(without_gaps=True)
+            return True
+        if event_matches(event, QKeySequence.StandardKey.Copy):
+            if not self._has_copyable_selection():
+                return False
+            self._copy_selection()
+            return True
+        if event_matches(event, SEQ_EXTRACT_KEY):
+            if not self._has_copyable_selection():
+                return False
+            self._extract_selection()
+            return True
+        if event_matches(event, Qt.Key.Key_F2):
+            rows = self._bars.selected_rows()
+            if len(rows) != 1 or self._bars.is_regional_selection():
+                return False
+            self._rename_selected_sequence()
+            return True
+        return False
 
     def _show_overview_context_menu(self, global_pos: QPoint) -> None:
         self._build_overview_context_menu().exec(global_pos)

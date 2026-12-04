@@ -1,4 +1,7 @@
-"""Sequence > Extract Sequences from Annotation (GFF/GTF/BED), BLAST-style window.
+"""Sequence > Extract Sequences (GFF/GTF/BED/BLAST), BLAST-style window.
+
+Inputs are GFF3 / GTF / BED annotations or BLAST output in any -outfmt; for
+BLAST, either the hit regions or the whole subject sequences are written.
 
 Inputs (the annotation files) / Settings / Options, with Cancel / Save / Run
 like BLAST. The genome always opens on the Manage Database reference genome; a
@@ -38,6 +41,7 @@ from repeatviewer.backends.annotation_extract import (
     NAME_AUTO,
     AnnotationExtractError,
     AnnotationSummary,
+    FORMAT_BLAST,
     ExtractCancelled,
     ExtractOptions,
     default_output_name,
@@ -72,21 +76,32 @@ from repeatviewer.widgets.help_button import field_with_help
 from repeatviewer.widgets.selected_inputs_label import with_selected_inputs_labels
 from repeatviewer.widgets.spin_boxes import NoWheelSpinBox as QSpinBox
 
-TITLE = "Extract Sequences from Annotation"
+TITLE = "Extract Sequences"
 TAB_EXTRACT = "extract"
 _BROWSE = "__browse__"
 _ANNOTATION_FILTER = (
-    "Annotation (*.gff *.gff3 *.gtf *.bed *.gff.gz *.gff3.gz *.gtf.gz *.bed.gz);;All files (*)"
+    "Annotation or BLAST output (*.gff *.gff3 *.gtf *.bed *.gz *.txt *.tsv *.tab *.csv "
+    "*.out *.blast *.blastn *.m8 *.xml *.json *.sam);;All files (*)"
 )
 _FASTA_FILTER = "FASTA (*.fa *.fasta *.fna *.fas *.fa.gz *.fasta.gz *.fna.gz);;All files (*)"
 _NAME_CHOICES = ("Auto", "ID", "Name", "gene_id", "transcript_id", "Parent", "Location")
 
 _INPUTS_HELP = (
-    "<b>Use selected files</b> (default): the GFF3, GTF or BED files selected in "
-    "the Files panel when you click Run.<br><br>"
+    "<b>Use selected files</b> (default): the GFF3, GTF, BED or BLAST output files "
+    "selected in the Files panel when you click Run.<br><br>"
     "<b>Define inputs</b>: choose other annotation files for this run only (click "
     "in Files/Folders or Browse). Paths are not remembered next time.<br><br>"
-    "Each file gives one FASTA, written beside it."
+    "Each file gives one FASTA, written beside it.<br><br>"
+    "BLAST output can be any <code>-outfmt</code>: tabular (6, 7, 10), text "
+    "report (0-4), XML (5, 14, 16), JSON (13, 15) or SAM (17)."
+)
+_BLAST_HELP = (
+    "<b>Hit regions</b>: the aligned part of each subject (sstart..send), named "
+    "chrom:start-end(strand) so MSA Extend can extend it; minus-strand hits are "
+    "reverse-complemented. Flanks add sequence around each hit.<br><br>"
+    "<b>Whole subject sequences</b>: every subject that was hit, once, named as "
+    "in the FASTA (for example whole contigs or reads). SAM and text reports "
+    "-outfmt 1-4 have no subject positions, so only this choice works for them."
 )
 _SETTINGS_HELP = (
     "Same result as <code>bedtools getfasta -s</code>: minus-strand features are "
@@ -115,6 +130,8 @@ class AnnotationExtractSettings:
     downstream: int = 0
     strand_aware: bool = True
     join_parts: bool = False
+    #: BLAST inputs: whole subject sequences instead of the hit regions.
+    blast_whole: bool = False
     last_dialog_tab: str = TAB_EXTRACT
     show_process_window: bool = False
     close_process_window_when_finished: bool = True
@@ -138,6 +155,7 @@ def load_annotation_extract_settings() -> AnnotationExtractSettings:
             downstream=max(0, int(raw.get("downstream", 0) or 0)),
             strand_aware=_to_bool(raw.get("strand_aware"), d.strand_aware),
             join_parts=_to_bool(raw.get("join_parts"), d.join_parts),
+            blast_whole=_to_bool(raw.get("blast_whole"), d.blast_whole),
             last_dialog_tab=str(raw.get("last_dialog_tab", TAB_EXTRACT)),
             show_process_window=_to_bool(raw.get("show_process_window"),
                                          d.show_process_window),
@@ -159,6 +177,7 @@ def save_annotation_extract_settings(s: AnnotationExtractSettings) -> None:
         "downstream": int(s.downstream),
         "strand_aware": bool(s.strand_aware),
         "join_parts": bool(s.join_parts),
+        "blast_whole": bool(s.blast_whole),
         "last_dialog_tab": s.last_dialog_tab if s.last_dialog_tab != DIALOG_TAB_OPTIONS
         else TAB_EXTRACT,
         "show_process_window": bool(s.show_process_window),
@@ -171,9 +190,12 @@ def extract_options_for(summary: AnnotationSummary | None,
     """ExtractOptions for one input file (types resolved against that file)."""
     key, _, values = s.filter_text.partition("=")
     key = key.strip() if values.strip() else ""
-    groups = gene_type_groups(summary) if summary is not None else []
+    blast = summary is not None and summary.fmt == FORMAT_BLAST
+    groups = gene_type_groups(summary) if summary is not None and not blast else []
     types = types_for_groups(summary, set(s.type_groups)) if groups else frozenset()
+    whole = blast and (s.blast_whole or not summary.has_coordinates)
     return ExtractOptions(
+        whole_sequences=whole,
         feature_types=types,
         filter_key=key,
         filter_values=parse_filter_values(values) if key else (),
@@ -183,6 +205,18 @@ def extract_options_for(summary: AnnotationSummary | None,
         join_parts=s.join_parts,
         name_key=s.name_key or NAME_AUTO,
     )
+
+
+def subject_fasta_beside(table: Path) -> Path | None:
+    """The FASTA a RepeatViewer BLAST run searched (``*.lnk.fa`` link beside it)."""
+    for link in sorted(Path(table).parent.glob("*.lnk.fa")):
+        try:
+            target = link.resolve()
+        except OSError:
+            continue
+        if target.is_file():
+            return target
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -197,22 +231,38 @@ class _GenomeCombo(QComboBox):
                  parent=None) -> None:
         super().__init__(parent)
         self.setFixedWidth(TOOL_PARAMS_FIELD_WIDTH)
-        seen: set[str] = set()
-        for label, path in genomes:
-            if str(path) in seen:
-                continue
-            seen.add(str(path))
-            shown = f"{label} (reference)" if reference is not None and path == reference else label
-            self.addItem(shown, str(path))
-            self.setItemData(self.count() - 1, str(path), Qt.ItemDataRole.ToolTipRole)
-        if not self.count():
-            self.addItem("No genome chosen", "")
-        self.addItem("Choose FASTA file…", _BROWSE)
         self._prev = 0
-        self.setCurrentIndex(0)
+        self.user_chosen = False
+        self.reload(genomes, reference, keep=None)
         self.activated.connect(self._on_activated)
 
+    def reload(self, genomes: list[tuple[str, Path]], reference: Path | None,
+               *, keep: str | None) -> None:
+        """Refill (after Manage Database); keep the current genome when listed."""
+        self.blockSignals(True)
+        try:
+            self.clear()
+            seen: set[str] = set()
+            for label, path in genomes:
+                if str(path) in seen:
+                    continue
+                seen.add(str(path))
+                shown = (f"{label} (reference)"
+                         if reference is not None and path == reference else label)
+                self.addItem(shown, str(path))
+                self.setItemData(self.count() - 1, str(path), Qt.ItemDataRole.ToolTipRole)
+            if not self.count():
+                self.addItem("No genome chosen", "")
+            self.addItem("Choose FASTA file…", _BROWSE)
+            self._prev = 0
+            self.setCurrentIndex(0)
+        finally:
+            self.blockSignals(False)
+        if keep:
+            self.select_path(keep)
+
     def _on_activated(self, index: int) -> None:
+        self.user_chosen = True
         if self.itemData(index) != _BROWSE:
             self._prev = index
             return
@@ -264,15 +314,22 @@ class AnnotationExtractDialog(QDialog):
         reference: Path | None = None,
         inputs: list[Path] | None = None,
         panel_files: list[Path] | None = None,
+        project=None,
+        genome_source=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"{TITLE} parameters")
+        self._project = project
+        #: Callable giving (genomes, reference) again after Manage Database.
+        self._genome_source = genome_source
+        self._db_manager = None
         s = initial or AnnotationExtractSettings()
         self._compact_size: QSize | None = None
         self._panel_files = [Path(p) for p in (panel_files or [])]
         self._scan_cache: dict[tuple[str, float], AnnotationSummary | None] = {}
         self._wanted_groups = set(s.type_groups)
+        self._blast_only = False
 
         # ---- Inputs --------------------------------------------------------
         self._input_selected = QRadioButton("Use selected files", self)
@@ -285,10 +342,10 @@ class AnnotationExtractDialog(QDialog):
             initial=[Path(p) for p in inputs] if inputs else None,
             start_empty=not inputs,
             placeholder="Click in Files/Folders or Browse…",
-            browse_title="Choose a GFF3, GTF or BED file",
+            browse_title="Choose a GFF3, GTF, BED or BLAST output file",
             file_filter=_ANNOTATION_FILTER,
             add_button_label="Add another input",
-            add_button_tooltip="Add another GFF3 / GTF / BED file.",
+            add_button_tooltip="Add another GFF3 / GTF / BED / BLAST file.",
             path_mode="file",
         )
         use_define = bool(inputs) and not self._same_as_panel(inputs)
@@ -321,6 +378,29 @@ class AnnotationExtractDialog(QDialog):
 
         # ---- Settings (Extract tab) ----------------------------------------
         self._genome = _GenomeCombo(list(genomes or []), reference, self)
+        self._genome_field = QWidget(self)
+        gl = QVBoxLayout(self._genome_field)
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(6)
+        gl.addWidget(self._genome)
+        manage = QPushButton("Manage Database", self._genome_field)
+        manage.clicked.connect(self._manage_databases)
+        gl.addWidget(manage, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self._blast_regions = QRadioButton("Hit regions", self)
+        self._blast_whole = QRadioButton("Whole subject sequences", self)
+        blast_group = QButtonGroup(self)
+        blast_group.addButton(self._blast_regions)
+        blast_group.addButton(self._blast_whole)
+        (self._blast_whole if s.blast_whole else self._blast_regions).setChecked(True)
+        self._blast_regions.toggled.connect(self._on_blast_mode)
+        self._blast_box = QWidget(self)
+        bl = QVBoxLayout(self._blast_box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(2)
+        bl.addWidget(field_with_help(self._blast_regions, "BLAST hits", _BLAST_HELP,
+                                     stretch=True))
+        bl.addWidget(self._blast_whole)
 
         self._types_box = QWidget(self)
         self._types_grid = QGridLayout(self._types_box)
@@ -330,7 +410,9 @@ class AnnotationExtractDialog(QDialog):
         self._type_checks: dict[str, QCheckBox] = {}
         self._types_note = QLabel(self)
         self._types_note.setObjectName("ToolHintLabel")
-        self._types_note.setWordWrap(True)
+        # One line, no wrapping: a wrapped label in a form row is measured
+        # before its width is known and gets clipped (qian, 2026-12-04).
+        self._types_note.setWordWrap(False)
 
         self._filter = QLineEdit(s.filter_text, self)
         self._filter.setPlaceholderText("Optional, e.g. gene_biotype=protein_coding")
@@ -384,11 +466,14 @@ class AnnotationExtractDialog(QDialog):
         heading = QLabel("<b>Settings</b>", basic)
         heading.setToolTip(_SETTINGS_HELP)
         form.addRow(heading)
-        form.addRow("Genome:", self._genome)
+        form.addRow("Genome:", self._genome_field)
+        self._blast_label = QLabel("BLAST hits:")
+        form.addRow(self._blast_label, self._blast_box)
         self._types_label = QLabel("Feature types:")
         form.addRow(self._types_label, field_with_help(self._types_box, "Feature types",
                                                        _TYPES_HELP, stretch=True))
-        form.addRow("", self._types_note)
+        self._types_note_label = QLabel("")
+        form.addRow(self._types_note_label, self._types_note)
         form.addRow("Attribute filter:", self._filter)
         form.addRow("Label sequences by:", self._name_by)
         form.addRow("Upstream flank:", self._upstream)
@@ -397,6 +482,7 @@ class AnnotationExtractDialog(QDialog):
         form.addRow("", self._join)
         form.addRow("", self._out_note)
         self._settings_forms.append(form)
+        self._form = form
         root.addWidget(basic)
         self._extract_page = extract_page
 
@@ -418,7 +504,8 @@ class AnnotationExtractDialog(QDialog):
         about = QLabel(
             "Sequences are cut by RepeatViewer itself (no external program). Output "
             "matches <code>bedtools getfasta -s</code>; joined pieces match "
-            "<code>-split</code>.", options_tab)
+            "<code>-split</code>. BLAST hit regions are named like RepeatViewer's own "
+            "BLAST sequences, so MSA Extend works on them.", options_tab)
         about.setWordWrap(True)
         about.setObjectName("ToolHintLabel")
         ol.addWidget(about)
@@ -544,10 +631,18 @@ class AnnotationExtractDialog(QDialog):
         counts: dict[str, int] = {}
         labels: dict[str, str] = {}
         files = self.run_files()
+        blast_files: list[Path] = []
+        blast_no_coords = 0
+        annotation_files = 0
         for path in files:
             summary = self.summary_for(path)
             if summary is None:
                 continue
+            if summary.fmt == FORMAT_BLAST:
+                blast_files.append(path)
+                blast_no_coords += 0 if summary.has_coordinates else 1
+                continue
+            annotation_files += 1
             for key, label, n, _types in gene_type_groups(summary):
                 counts[key] = counts.get(key, 0) + n
                 labels[key] = label
@@ -559,24 +654,111 @@ class AnnotationExtractDialog(QDialog):
         tick_all_raw = not any(k in self._wanted_groups for k in raw)
         genes = [k for k in order if not k.startswith(RAW_TYPE_PREFIX)]
         tick_gene = not any(k in self._wanted_groups for k in genes)
+        # Long type names (TE annotations) get 2 columns so none is cut off.
+        columns = 3 if all(len(labels[k]) <= 14 for k in order) else 2
         for i, key in enumerate(order):
             box = QCheckBox(f"{labels[key]}  ({counts[key]:,})", self._types_box)
+            box.setMinimumWidth(box.sizeHint().width())
             box.setProperty("group_key", key)
             box.setChecked(key in self._wanted_groups
                            or (tick_all_raw and key.startswith(RAW_TYPE_PREFIX))
                            or (tick_gene and key == (genes[0] if genes else "")))
             box.toggled.connect(self._update_note)
-            self._types_grid.addWidget(box, i // 3, i % 3)
+            self._types_grid.addWidget(box, i // columns, i % columns)
             self._type_checks[key] = box
         if not files:
-            note = "Select a GFF3, GTF or BED file to see its feature types."
-        elif not order:
+            note = "Select a GFF, GTF, BED or BLAST file first."
+        elif not order and not blast_files:
             note = "No features found in the input."
+        elif blast_no_coords and blast_no_coords == len(blast_files) and not annotation_files:
+            note = "No hit positions in this file: whole sequences only."
         else:
             note = ""
         self._types_note.setText(note)
-        self._types_note.setVisible(bool(note))
+        self._types_note.setToolTip(
+            "SAM and BLAST text reports -outfmt 1-4 do not give subject positions."
+            if "positions" in note else ""
+        )
+        show_types = bool(order)
+        self._form.setRowVisible(self._types_label, show_types)
+        # Without checkboxes the note takes the Feature types row itself.
+        self._types_note_label.setText(
+            "Feature types:" if note and not blast_files else ""
+        )
         self._types_box.setVisible(bool(order))
+        self._form.setRowVisible(self._types_note_label, bool(note))
+        self._form.setRowVisible(self._blast_label, bool(blast_files))
+        all_no_coords = bool(blast_files) and blast_no_coords == len(blast_files)
+        self._blast_only = bool(blast_files) and not annotation_files
+        self._blast_regions.setEnabled(not all_no_coords)
+        if all_no_coords:
+            self._blast_whole.setChecked(True)
+        self._form.setRowVisible(self._join, not self._blast_only)
+        if blast_files and not self._genome.user_chosen:
+            subject = subject_fasta_beside(blast_files[0])
+            if subject is not None:
+                self._genome.select_path(str(subject))
+        self._on_blast_mode()
+        if self.isVisible():  # rows came or went: shrink/grow to fit
+            self._compact_size = None
+            QTimer.singleShot(0, self._fit_to_content)
+
+    # ------------------------------------------------------ Manage Database
+
+    def _manage_databases(self) -> None:
+        """Same Manage Database window as BLAST; a picked genome is selected here."""
+        from repeatviewer.views.blast_database_dialog import BlastDatabaseManagerDialog
+
+        if self._project is None:
+            return
+        existing = self._db_manager
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
+        dialog = BlastDatabaseManagerDialog(self._project, parent=self)
+        self._db_manager = dialog
+        dialog.references_changed.connect(lambda: self._reload_genomes())
+        dialog.finished.connect(self._on_manager_finished)
+        dialog.set_pick_mode(True, callback=self._on_database_picked,
+                             role_filter="blast", compatible="blast_nucl")
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_database_picked(self, payload) -> None:
+        from repeatviewer.views.manage_references_dialog import fasta_path_from_database_pick
+
+        path = fasta_path_from_database_pick(payload)
+        if path is None:
+            return
+        self._reload_genomes(keep=str(Path(path).expanduser().resolve()))
+        self._genome.user_chosen = True
+
+    def _on_manager_finished(self, _result: int = 0) -> None:
+        self._db_manager = None
+        self._reload_genomes()
+
+    def _reload_genomes(self, keep: str | None = None) -> None:
+        if self._genome_source is None:
+            if keep:
+                self._genome.select_path(keep)
+            return
+        genomes, reference = self._genome_source()
+        current = self._genome.currentData()
+        self._genome.reload(list(genomes), reference,
+                            keep=keep or (str(current) if current and current != _BROWSE
+                                          else None))
+
+    def _on_blast_mode(self, *_a) -> None:
+        """Hit-region settings do not apply to whole subject sequences."""
+        whole_only = (
+            self._blast_only
+            and (self._blast_whole.isChecked() or not self._blast_regions.isEnabled())
+        )
+        for w in (self._upstream, self._downstream, self._strand, self._filter,
+                  self._name_by):
+            w.setEnabled(not whole_only)
         self._update_note()
 
     @staticmethod
@@ -615,6 +797,7 @@ class AnnotationExtractDialog(QDialog):
             downstream=self._downstream.value(),
             strand_aware=self._strand.isChecked(),
             join_parts=self._join.isChecked(),
+            blast_whole=self._blast_whole.isChecked(),
             last_dialog_tab=self._tab_keys[self._tabs.currentIndex()],
             show_process_window=self._show_process_window.isChecked(),
             close_process_window_when_finished=self._close_process_window.isChecked(),
@@ -631,6 +814,7 @@ class AnnotationExtractDialog(QDialog):
         self._downstream.setValue(d.downstream)
         self._strand.setChecked(d.strand_aware)
         self._join.setChecked(d.join_parts)
+        self._blast_regions.setChecked(not d.blast_whole)
         self._show_process_window.setChecked(d.show_process_window)
         self._close_process_window.setChecked(d.close_process_window_when_finished)
 
@@ -640,8 +824,8 @@ class AnnotationExtractDialog(QDialog):
             return "Choose a genome FASTA."
         files = self.run_files()
         if not files:
-            return ("Select one or more GFF3, GTF or BED files in the Files panel, "
-                    "or add them under Define inputs.")
+            return ("Select one or more GFF3, GTF, BED or BLAST output files in the "
+                    "Files panel, or add them under Define inputs.")
         if self._type_checks and not self._checked_groups():
             return "Tick at least one feature type."
         text = self._filter.text().strip()
@@ -658,6 +842,12 @@ class AnnotationExtractDialog(QDialog):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._sync_field_column()
+        if not getattr(self, "_refit_on_show_done", False):
+            # Rows hidden before the first show (BLAST / types) are only
+            # measured right once visible: fit again so no gap is left.
+            self._refit_on_show_done = True
+            self._compact_size = None
+            QTimer.singleShot(0, self._fit_to_content)
 
     def sizeHint(self) -> QSize:  # noqa: N802
         return self._compact_size or super().sizeHint()

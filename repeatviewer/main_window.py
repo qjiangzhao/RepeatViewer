@@ -457,13 +457,6 @@ from repeatviewer.backends.blast_genome_plot import (
     TE_INPUT_KIND_CONSENSUS,
     TE_INPUT_KIND_MASKING,
 )
-from repeatviewer.backends.blast_hit_subjects import (
-    BLAST_OUTPUT_SUFFIXES,
-    BlastOutputError,
-    looks_like_blast_output,
-    read_blast_subject_ids,
-    resolve_ordinal_ids,
-)
 from repeatviewer.backends.te_abundance_plot import (
     te_abundance_plot_html_path_for_sources,
     write_te_abundance_plot_html,
@@ -606,8 +599,11 @@ from repeatviewer.job_options import (
     TsdSearchOptions,
 )
 from repeatviewer.views.samtools_dialog import SamtoolsParamsDialog
+from repeatviewer.backends.name_index import NameIndex
+from repeatviewer.views.find_files_dialog import FindFilesDialog, NameIndexNotifier
 from repeatviewer.keyboard_shortcuts import (
     DELETE_FILES_KEY,
+    FIND_FILES_KEY,
     SHOW_SHORTCUTS_KEY,
     KeyboardShortcutsDialog,
     show_shortcut,
@@ -3288,6 +3284,11 @@ class MainWindow(
         self._apply_browser_panel_font()
         self._fs_watcher = QFileSystemWatcher(self)
         self._fs_watcher.directoryChanged.connect(self._on_watched_directory_changed)
+        # Names of every file and folder under the workspace folders, for
+        # File > Search Files… (built and refreshed off the GUI thread).
+        self._name_index_notifier = NameIndexNotifier(self)
+        self._name_index = NameIndex(on_changed=self._name_index_notifier.changed.emit)
+        self._find_files_dialog: FindFilesDialog | None = None
         self._fs_refresh_timer = QTimer(self)
         self._fs_refresh_timer.setSingleShot(True)
         self._fs_refresh_timer.setInterval(400)
@@ -3414,6 +3415,60 @@ class MainWindow(
             return
         self._folder_tree.select_folder_item(item)
 
+    # ------------------------------------------------ Find Files and Folders
+    def _show_find_files(self) -> None:
+        """File > Search Files…: search every workspace folder by name."""
+        dialog = self._find_files_dialog
+        if dialog is None:
+            dialog = FindFilesDialog(
+                self._name_index,
+                self._name_index_notifier,
+                reveal=self._reveal_found_path,
+                accept_entry=self._find_files_accepts,
+                reveal_in_file_manager=self._reveal_in_file_manager,
+                parent=self,
+            )
+            self._find_files_dialog = dialog
+        dialog.open_find()
+
+    def _find_files_accepts(self, path: Path, is_dir: bool) -> bool:
+        """Leave out files the Files panel hides (BLAST index sidecars, caches…)."""
+        return is_dir or not self._is_hidden_browser_file(path)
+
+    def _note_name_index_change(self, directory: str) -> None:
+        dialog = self._find_files_dialog
+        if dialog is not None and dialog.isVisible():
+            self._name_index.refresh_path(Path(directory))
+        else:
+            self._name_index.mark_stale(Path(directory))
+
+    def _reveal_found_path(self, path: Path, is_dir: bool) -> None:
+        """Select a Find result in the Folders tree (and Files panel for a file)."""
+        try:
+            target = path.expanduser().resolve()
+        except OSError:
+            target = path.expanduser()
+        if not (target.is_dir() if is_dir else target.is_file()):
+            self._name_index.refresh_path(target)
+            self._set_status_message(
+                f"No longer there: {target.name}", 5000, override_file_link=True
+            )
+            return
+        folder = target if is_dir else target.parent
+        # A filter that would hide the result is cleared.
+        folder_needle = self._folder_filter.text().strip().lower()
+        if folder_needle and folder_needle not in folder.name.lower():
+            self._folder_filter.clear()
+        file_needle = self._file_filter.text().strip().lower()
+        if not is_dir and file_needle and file_needle not in target.name.lower():
+            self._file_filter.clear()
+        if is_dir:
+            self._navigate_to_folder(target, record_history=True, open_preview=False)
+            self._folder_tree.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self._locate_status_file_in_files_panel(target)
+            self._file_list.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def _update_directory_watchers(self) -> None:
         watched: set[str] = set()
         for root in self._collect_root_folders():
@@ -3429,8 +3484,11 @@ class MainWindow(
         to_add = sorted(watched - current)
         if to_add:
             self._fs_watcher.addPaths(to_add)
+        # Folders added or removed: index the new trees, drop the old ones.
+        self._name_index.set_roots(self._collect_root_folders())
 
     def _on_watched_directory_changed(self, directory: str) -> None:
+        self._note_name_index_change(directory)
         if time.monotonic() < self._watcher_refresh_suppressed_until:
             return
         # Tool jobs write many files into the open folder. Rebuilding a large
@@ -5381,67 +5439,14 @@ class MainWindow(
             self._extract_thread = None
 
     def _extract_sequences_from_hit_table(self, blast_txt: object = None) -> None:
-        """Sequence > Extract Subject Sequences from BLAST Hit Table.
-
-        Reads the subject names from BLAST output in any common format
-        (tabular -outfmt 6/7/10 in any column order, text reports 0-4, XML,
-        JSON, SAM; see backends/blast_hit_subjects.py), so no ID list has to
-        be made by hand. The subject FASTA is the genome the BLAST ran
-        against -- taken from the ``*.lnk.fa`` reference link written beside
-        the results, then the project genome, and only then asked for.
-        """
-        title = "Extract Subject Sequences"
-        if isinstance(blast_txt, (str, Path)):
-            table = Path(blast_txt).expanduser().resolve()
-        else:
-            selected = [
-                p for p in self._selected_files()
-                if p.is_file() and (is_blast_table_file(p) or looks_like_blast_output(p))
-            ]
-            if len(selected) > 1:
-                QMessageBox.information(self, title, "Select one BLAST hit table.")
-                return
-            if selected:
-                table = selected[0].resolve()
-            else:
-                patterns = " ".join(f"*{s}" for s in BLAST_OUTPUT_SUFFIXES)
-                start = str(self._current_folder or Path.home())
-                path, _ = QFileDialog.getOpenFileName(
-                    self,
-                    "Choose a BLAST hit table",
-                    start,
-                    f"BLAST output ({patterns} *.gz);;All files (*)",
-                )
-                if not path:
-                    return
-                table = Path(path).expanduser().resolve()
-
-        try:
-            parsed = read_blast_subject_ids(table)
-        except BlastOutputError as exc:
-            QMessageBox.warning(self, title, str(exc))
-            return
-        if not parsed.ids:
-            QMessageBox.information(
-                self, title, f"No subject hits found in {table.name}."
-            )
-            return
-
-        subject = self._subject_fasta_for_hit_table(table)
-        if subject is None:
-            return
-        if parsed.ordinals:
-            try:
-                parsed = resolve_ordinal_ids(parsed, subject)
-            except OSError as exc:
-                QMessageBox.warning(self, title, str(exc))
-                return
-        self._extract_sequences_from_list(
-            subject, initial_ids="\n".join(parsed.ids), initial_column=1
-        )
+        """BLAST output now opens the combined Extract Sequences window."""
+        self._extract_sequences_from_annotation(blast_txt)
 
     def _extract_sequences_from_annotation(self, annotation: object = None) -> None:
-        """Sequence > Extract Sequences from Annotation: GFF3/GTF/BED -> FASTA.
+        """Sequence > Extract Sequences from GFF/GTF/BED/BLAST -> FASTA.
+
+        BLAST output (any -outfmt) gives the hit regions or the whole subject
+        sequences; see views/annotation_extract_dialog.py.
 
         The genome opens on the Manage Database reference genome every time;
         another genome picked in the dialog is used for that run only.
@@ -5489,6 +5494,8 @@ class MainWindow(
             reference=reference,
             inputs=inputs,
             panel_files=self._selected_files(),
+            project=self._project,
+            genome_source=lambda: managed_genome_choices(self),
             parent=self,
         )
         self._configure_app_floating_dialog(dialog)
@@ -5524,7 +5531,8 @@ class MainWindow(
         if not files or genome is None:
             QMessageBox.information(
                 self, TITLE,
-                "Select one or more GFF3, GTF or BED files and a genome FASTA.",
+                "Select one or more GFF3, GTF, BED or BLAST output files and a "
+                "genome FASTA.",
             )
             return
         jobs = []
@@ -5575,7 +5583,7 @@ class MainWindow(
         notes = [str(n) for n in result.get("notes", []) if str(n).strip()]
         if notes:
             QMessageBox.information(
-                self, "Extract Sequences from Annotation", "\n\n".join(notes[:8])
+                self, "Extract Sequences", "\n\n".join(notes[:8])
             )
 
     @Slot(str)
@@ -5583,7 +5591,7 @@ class MainWindow(
         if error.strip() == CANCELLED_MESSAGE:
             return
         QMessageBox.warning(
-            self, "Extract Sequences from Annotation", error.strip() or "Unknown error."
+            self, "Extract Sequences", error.strip() or "Unknown error."
         )
 
     def _subject_fasta_for_hit_table(self, table: Path) -> Path | None:
@@ -6747,6 +6755,11 @@ class MainWindow(
         new_folder_action = file_menu.addAction("New &Folder…", lambda: self._create_folder(None))
         new_folder_action.setShortcut(QKeySequence("Ctrl+Shift+N"))
         new_folder_action.setStatusTip("Create a folder inside the current workspace folder")
+        search_files_action = file_menu.addAction("Search Files…", self._show_find_files)
+        search_files_action.setShortcut(QKeySequence(FIND_FILES_KEY))
+        search_files_action.setStatusTip(
+            "Search every file and folder in the Folders panel by name"
+        )
         file_menu.addSeparator()
         refs_action = file_menu.addAction(
             "Manage &Database…", self._open_manage_references
@@ -6777,11 +6790,7 @@ class MainWindow(
         seq_menu.addAction("Combine Sequences to One File", self._group_sequences)
         seq_menu.addAction("Extract Sequences from File", self._extract_sequences_from_list)
         seq_menu.addAction(
-            "Extract Subject Sequences from BLAST Hit Table…",
-            self._extract_sequences_from_hit_table,
-        )
-        seq_menu.addAction(
-            "Extract Sequences from Annotation (GFF/GTF/BED)…",
+            "Extract Sequences from GFF/GTF/BED/BLAST…",
             self._extract_sequences_from_annotation,
         )
         seq_menu.addSeparator()

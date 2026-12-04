@@ -387,7 +387,11 @@ def test_overview_zoom_bar_matches_map_position_toolbar(
     bar.set_overview_mode(True)
     assert not bar.pos_start.isHidden()
     assert bar.name_filter.isHidden()
-    labels = {btn.text() for btn in bar._overview_host.findChildren(QPushButton)}
+    from repeatviewer.widgets.preview_controls import toolbar_button_name
+
+    labels = {
+        toolbar_button_name(btn) for btn in bar._overview_host.findChildren(QPushButton)
+    }
     assert "Select" in labels
     assert "Fit" in labels
     assert "Extract" not in labels

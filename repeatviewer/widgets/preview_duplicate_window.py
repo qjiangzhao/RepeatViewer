@@ -25,12 +25,15 @@ from repeatviewer.widgets.task_progress import TaskProgressPanel
 class PreviewDuplicateWindow(QWidget):
     """Independent Preview window; file-list clicks in the main app do not change it.
 
-    Uses a Tool window parented to the main window so it stays above RepeatViewer
-    (without ``WindowStaysOnTopHint``, which would cover other apps).
+    A normal window parented to the main window so it closes with the app; the
+    main window raises it again when RepeatViewer is activated
+    (``_raise_preview_duplicate_windows``).
     """
 
+    # A normal window, not Qt.Tool: on macOS Tool windows are utility panels
+    # with smaller close/minimize/zoom buttons than the main window.
     _WINDOW_FLAGS = (
-        Qt.WindowType.Tool
+        Qt.WindowType.Window
         | Qt.WindowType.CustomizeWindowHint
         | Qt.WindowType.WindowTitleHint
         | Qt.WindowType.WindowSystemMenuHint

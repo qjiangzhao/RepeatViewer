@@ -293,3 +293,57 @@ def test_extracted_sequences_can_be_extended(genome: Path, tmp_path: Path) -> No
     same = tmp_path / "same.fa"
     extend_sequences_by_header(str(out), str(genome), 0, 0, sizes, str(same))
     assert [r[1] for r in _read_fasta(same)] == [r[1] for r in _read_fasta(out)]
+
+
+# ---------------------------------------------------------------- BLAST input
+
+BLAST6 = (
+    "q1\tchr1\t100.000\t16\t0\t0\t1\t16\t5\t20\t1e-5\t30\n"   # + strand
+    "q2\tchr1\t100.000\t11\t0\t0\t1\t11\t40\t30\t1e-4\t22\n"  # - strand (sstart > send)
+    "q3\tchr2\t100.000\t5\t0\t0\t1\t5\t1\t5\t1e-2\t10\n"
+)
+
+
+def test_blast_table_is_an_input(genome: Path, tmp_path: Path) -> None:
+    from repeatviewer.backends.annotation_extract import FORMAT_BLAST, annotation_format
+
+    table = tmp_path / "hits_bn.txt"
+    table.write_text(BLAST6)
+    assert is_extractable_annotation(table) and annotation_format(table) == FORMAT_BLAST
+    summary = scan_annotation(table)
+    assert summary.has_coordinates and summary.feature_count == 3
+    out = tmp_path / "out.fa"
+    extract_annotation_sequences(genome, table, out, ExtractOptions())
+    recs = _read_fasta(out)
+    assert [r[0] for r in recs] == [
+        "chr1:4-20(+) q1 BLAST_hit",
+        "chr1:29-40(-) q2 BLAST_hit revcomp",
+        "chr2:0-5(+) q3 BLAST_hit",
+    ]
+    assert recs[0][1] == CHR1[4:20] and recs[1][1] == _rc(CHR1[29:40])
+    assert default_output_name(table, ExtractOptions()) == "hits_bn_hits.fa"
+    # whole subjects, once each, named as in the genome
+    whole = ExtractOptions(whole_sequences=True)
+    extract_annotation_sequences(genome, table, out, whole)
+    assert _read_fasta(out) == [("chr1", CHR1), ("chr2", CHR2)]
+    assert default_output_name(table, whole) == "hits_bn_subjects.fa"
+    # filter by query
+    extract_annotation_sequences(
+        genome, table, out, ExtractOptions(filter_key="query", filter_values=("q3",))
+    )
+    assert [r[0].split()[0] for r in _read_fasta(out)] == ["chr2:0-5(+)"]
+
+
+def test_blast_sam_needs_whole_subjects(genome: Path, tmp_path: Path) -> None:
+    sam = tmp_path / "hits.sam"
+    sam.write_text(
+        "@HD\tVN:1.2\n@PG\tID:0\tPN:blastn\n"
+        "Subject_2\t0\tQuery_1\t1\t255\t5M\t*\t0\t0\t*\t*\n"   # 2nd sequence: chr2
+        "BL_ORD_ID:0\t0\tQuery_1\t1\t255\t5M\t*\t0\t0\t*\t*\n"  # 1st sequence: chr1
+    )
+    assert not scan_annotation(sam).has_coordinates
+    out = tmp_path / "out.fa"
+    with pytest.raises(AnnotationExtractError, match="Whole subject"):
+        extract_annotation_sequences(genome, sam, out, ExtractOptions())
+    extract_annotation_sequences(genome, sam, out, ExtractOptions(whole_sequences=True))
+    assert [r[0] for r in _read_fasta(out)] == ["chr2", "chr1"]

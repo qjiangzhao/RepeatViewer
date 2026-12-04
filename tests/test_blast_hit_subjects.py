@@ -20,12 +20,15 @@ from repeatviewer.backends.blast_hit_subjects import (
     FMT_XML,
     FMT_XML2,
     BlastOutputError,
+    iter_blast_hits,
     looks_like_blast_output,
     read_blast_subject_ids,
     resolve_ordinal_ids,
 )
 
 WANT = ["ctg2", "ctg4", "ctg1"]
+# Subject positions of those hits in the real-BLAST test (1-based, strand).
+REGIONS = [("ctg2", 101, 700, "+"), ("ctg4", 1001, 1500, "+"), ("ctg1", 201, 600, "-")]
 
 TAB = (
     "q1\tctg2\t100.000\t600\t0\t0\t1\t600\t101\t700\t0.0\t1109\n"
@@ -180,9 +183,10 @@ def test_real_blast_every_outfmt(tmp_path: Path) -> None:
     subj = tmp_path / "subj.fa"
     subj.write_text("".join(f">{n} some description words\n{s}\n" for n, s in subs.items()))
     query = tmp_path / "q.fa"
+    rc = str.maketrans("ACGT", "TGCA")
     query.write_text(
         ">q1\n" + subs["ctg2"][100:700] + "\n>q2\n"
-        + subs["ctg4"][1000:1500] + subs["ctg1"][200:600] + "\n"
+        + subs["ctg4"][1000:1500] + subs["ctg1"][200:600][::-1].translate(rc) + "\n"
     )
     subprocess.run([str(makedb), "-in", str(subj), "-dbtype", "nucl", "-out",
                     str(tmp_path / "db")], check=True, capture_output=True)
@@ -196,3 +200,6 @@ def test_real_blast_every_outfmt(tmp_path: Path) -> None:
             result = resolve_ordinal_ids(read_blast_subject_ids(out), subj)
             assert result.ids == WANT, (outfmt, target[0], result.ids)
             assert looks_like_blast_output(out)
+            hits = [(h.subject, h.start, h.end, h.strand) for h in iter_blast_hits(out)]
+            if any(h[1] for h in hits):  # formats with subject positions
+                assert hits == REGIONS, (outfmt, target[0], hits)

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
+    QColor,
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QIcon,
+    QIconEngine,
     QMouseEvent,
     QNativeGestureEvent,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
@@ -68,8 +76,6 @@ _MULTI_FASTA_DEFAULT_TAB_CHOICES: tuple[tuple[str, DefaultFastaPreviewTab], ...]
 )
 
 
-DETACH_WINDOW_TEXT = "Detach window"
-DOCK_BACK_WINDOW_TEXT = "Put back in main window"
 
 
 def _host_preview_dock(widget: QWidget | None) -> QDockWidget | None:
@@ -128,46 +134,387 @@ def dock_back_preview_dock(dock: QDockWidget) -> None:
         window.activateWindow()
 
 
-def _add_detach_window_action(menu: QMenu, owner: QWidget) -> QAction:
-    """Actions → Detach window / Put back in main window for the Preview dock.
+DUPLICATE_WINDOW_TIP = (
+    "Duplicate window\nOpen a separate Preview window for this file. "
+    "It stays open until you close it and is not replaced when you "
+    "click other sequences."
+)
+DETACH_WINDOW_TIP = (
+    "Detach window\nMove Preview out of the main window into its own window. "
+    "Click again to put it back."
+)
+DOCK_BACK_WINDOW_TIP = (
+    "Put back in main window\nDock Preview back into the RepeatViewer main window."
+)
+SPLIT_WINDOW_TIP = (
+    "Split window\nShow this file in two side-by-side panes inside Preview. "
+    "Right-click Text / Overview / Dotplot to open that tab in the "
+    "other pane. Click again to close the split."
+)
 
-    Hidden when the bar is not inside a dock panel (Duplicate windows).
+
+def draw_toolbar_glyph(painter: QPainter, glyph: str, rect: QRectF, color: QColor) -> None:
+    """Paint a 16x16-design line icon into *rect* (toolbar and window buttons)."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.translate(rect.x(), rect.y())
+    painter.scale(rect.width() / 16.0, rect.height() / 16.0)
+    pen = QPen(color, 1.4)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    g = glyph
+    if g == "select":
+        # Range brackets with a double arrow: zoom to the Position range.
+        painter.drawLine(QPointF(1.5, 3), QPointF(1.5, 13))
+        painter.drawLine(QPointF(14.5, 3), QPointF(14.5, 13))
+        painter.drawLine(QPointF(4, 8), QPointF(12, 8))
+        arrows = QPainterPath()
+        arrows.moveTo(6.5, 5.5)
+        arrows.lineTo(4, 8)
+        arrows.lineTo(6.5, 10.5)
+        arrows.moveTo(9.5, 5.5)
+        arrows.lineTo(12, 8)
+        arrows.lineTo(9.5, 10.5)
+        painter.drawPath(arrows)
+    elif g == "fit":
+        # Four corners pushed out to the edges: fit everything in view.
+        corners = QPainterPath()
+        corners.moveTo(1.5, 5.5)
+        corners.lineTo(1.5, 1.5)
+        corners.lineTo(5.5, 1.5)
+        corners.moveTo(10.5, 1.5)
+        corners.lineTo(14.5, 1.5)
+        corners.lineTo(14.5, 5.5)
+        corners.moveTo(14.5, 10.5)
+        corners.lineTo(14.5, 14.5)
+        corners.lineTo(10.5, 14.5)
+        corners.moveTo(5.5, 14.5)
+        corners.lineTo(1.5, 14.5)
+        corners.lineTo(1.5, 10.5)
+        painter.drawPath(corners)
+        painter.drawRect(QRectF(5, 6, 6, 4))
+    elif g == "clean":
+        # Broom: handle plus a fanned head.
+        painter.drawLine(QPointF(14.5, 1.5), QPointF(8.5, 7.5))
+        head = QPainterPath()
+        head.moveTo(6.5, 6.5)
+        head.lineTo(9.5, 9.5)
+        head.lineTo(6, 15)
+        head.lineTo(1, 10)
+        head.closeSubpath()
+        painter.drawPath(head)
+        painter.drawLine(QPointF(4.2, 12.2), QPointF(7.2, 9.2))
+    elif g == "cons":
+        # Several aligned rows merging into one bold consensus row.
+        for y in (2.0, 5.0, 8.0):
+            painter.drawLine(QPointF(2, y), QPointF(14, y))
+        bold = QPen(pen)
+        bold.setWidthF(2.6)
+        painter.setPen(bold)
+        painter.drawLine(QPointF(2.5, 13.5), QPointF(13.5, 13.5))
+        painter.setPen(pen)
+        painter.drawLine(QPointF(8, 9.5), QPointF(8, 11))
+    elif g in ("save", "save_dirty"):
+        # Floppy disk; a filled dot top-right means unsaved changes.
+        disk = QPainterPath()
+        disk.moveTo(2.5, 1.5)
+        disk.lineTo(11.5, 1.5)
+        disk.lineTo(14.5, 4.5)
+        disk.lineTo(14.5, 13.5)
+        disk.quadTo(14.5, 14.5, 13.5, 14.5)
+        disk.lineTo(2.5, 14.5)
+        disk.quadTo(1.5, 14.5, 1.5, 13.5)
+        disk.lineTo(1.5, 2.5)
+        disk.quadTo(1.5, 1.5, 2.5, 1.5)
+        painter.drawPath(disk)
+        painter.drawRect(QRectF(4.5, 1.5, 6, 4))
+        painter.drawRect(QRectF(4, 9, 8, 5.5))
+        if g == "save_dirty":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(230, 110, 20))
+            painter.drawEllipse(QPointF(13.2, 2.8), 3.0, 3.0)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(pen)
+    elif g == "ann":
+        # Feature arrow sitting on a sequence line.
+        painter.drawLine(QPointF(1, 12.5), QPointF(15, 12.5))
+        feature = QPainterPath()
+        feature.moveTo(2.5, 4)
+        feature.lineTo(10.5, 4)
+        feature.lineTo(14, 7)
+        feature.lineTo(10.5, 10)
+        feature.lineTo(2.5, 10)
+        feature.closeSubpath()
+        painter.drawPath(feature)
+    elif g == "duplicate":
+        # Back window (only its visible edges), then front window.
+        back = QPainterPath()
+        back.moveTo(5, 3)
+        back.lineTo(5, 1)
+        back.lineTo(15, 1)
+        back.lineTo(15, 10)
+        back.lineTo(12, 10)
+        painter.drawPath(back)
+        painter.drawRoundedRect(QRectF(1, 5, 11, 10), 1.5, 1.5)
+        painter.drawLine(QPointF(1, 8), QPointF(12, 8))
+    elif g == "split":
+        painter.drawRoundedRect(QRectF(1, 2, 14, 12), 1.5, 1.5)
+        painter.drawLine(QPointF(8, 2), QPointF(8, 14))
+        painter.drawLine(QPointF(1, 5), QPointF(15, 5))
+    else:
+        # Window with an arrow leaving (detach) or entering (dock back).
+        frame = QPainterPath()
+        frame.moveTo(7, 3)
+        frame.lineTo(2, 3)
+        frame.quadTo(1, 3, 1, 4)
+        frame.lineTo(1, 14)
+        frame.quadTo(1, 15, 2, 15)
+        frame.lineTo(12, 15)
+        frame.quadTo(13, 15, 13, 14)
+        frame.lineTo(13, 9)
+        painter.drawPath(frame)
+        if g == "dock_back":
+            tail, head = QPointF(15, 1), QPointF(7, 9)
+            wing_a, wing_b = QPointF(7, 4.5), QPointF(11.5, 9)
+        else:
+            tail, head = QPointF(7, 9), QPointF(15, 1)
+            wing_a, wing_b = QPointF(10.5, 1), QPointF(15, 5.5)
+        painter.drawLine(tail, head)
+        arrow = QPainterPath()
+        arrow.moveTo(wing_a)
+        arrow.lineTo(head)
+        arrow.lineTo(wing_b)
+        painter.drawPath(arrow)
+    painter.restore()
+
+
+class _GlyphIconEngine(QIconEngine):
+    """QIcon that paints a toolbar glyph in the current palette text colour."""
+
+    def __init__(self, glyph: str) -> None:
+        super().__init__()
+        self._glyph = glyph
+
+    def _color(self, mode) -> QColor:
+        pal = QGuiApplication.palette()
+        group = (
+            QPalette.ColorGroup.Disabled
+            if mode == QIcon.Mode.Disabled
+            else QPalette.ColorGroup.Active
+        )
+        return pal.color(group, QPalette.ColorRole.ButtonText)
+
+    def paint(self, painter, rect, mode, state) -> None:  # noqa: N802
+        draw_toolbar_glyph(painter, self._glyph, QRectF(rect), self._color(mode))
+
+    def pixmap(self, size, mode, state):  # noqa: N802
+        return self.scaledPixmap(size, mode, state, 1.0)
+
+    def scaledPixmap(self, size, mode, state, scale):  # noqa: N802
+        scale = max(1.0, float(scale))
+        pm = QPixmap(int(size.width() * scale), int(size.height() * scale))
+        pm.setDevicePixelRatio(scale)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        draw_toolbar_glyph(
+            p,
+            self._glyph,
+            QRectF(0, 0, size.width(), size.height()),
+            self._color(mode),
+        )
+        p.end()
+        return pm
+
+    def clone(self) -> "_GlyphIconEngine":
+        return _GlyphIconEngine(self._glyph)
+
+
+def toolbar_glyph_icon(glyph: str) -> QIcon:
+    return QIcon(_GlyphIconEngine(glyph))
+
+
+TOOLBAR_ICON_BUTTON_WIDTH = 26
+
+
+def make_toolbar_icon_button(btn: QPushButton, glyph: str, name: str) -> None:
+    """Turn a compact text button (Select, Fit, …) into an icon-only button.
+
+    The name stays as the accessible name and the first tooltip line.
     """
-    action = QAction(DETACH_WINDOW_TEXT, menu)
+    tip = btn.toolTip()
+    btn.setText("")
+    btn.setIcon(toolbar_glyph_icon(glyph))
+    btn.setIconSize(QSize(14, 14))
+    btn.setAccessibleName(name)
+    btn.setProperty("toolbarIconName", name)
+    btn.setStyleSheet(COMPACT_BUTTON_QSS.replace("padding: 0px 8px;", "padding: 0px;"))
+    btn.setFixedWidth(TOOLBAR_ICON_BUTTON_WIDTH)
+    if tip and not tip.startswith(name + "\n"):
+        btn.setToolTip(f"{name}\n{tip}")
+    elif not tip:
+        btn.setToolTip(name)
 
-    def _sync() -> None:
-        dock = _host_preview_dock(owner)
+
+def toolbar_button_name(btn: QWidget) -> str:
+    """Visible text, or the name of an icon-only toolbar button."""
+    name = btn.property("toolbarIconName")
+    if isinstance(name, str) and name:
+        return name
+    text = getattr(btn, "text", None)
+    return text() if callable(text) else ""
+
+
+class PreviewWindowButton(QToolButton):
+    """Small icon button (Duplicate / Detach / Split) drawn with the palette.
+
+    Glyphs are painted, not loaded, so they follow light/dark mode.
+    """
+
+    def __init__(self, glyph: str, action: QAction | None, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._glyph = glyph
+        self._action = action
+        self.setObjectName(f"PreviewWindowButton_{glyph}")
+        self.setAutoRaise(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_MacShowFocusRect, False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedSize(ZOOM_CONTROL_HEIGHT + 4, ZOOM_CONTROL_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        if action is not None:
+            self.setToolTip(action.toolTip())
+            self.clicked.connect(self._trigger_action)
+
+    def glyph(self) -> str:
+        return self._glyph
+
+    def set_glyph(self, glyph: str) -> None:
+        if glyph != self._glyph:
+            self._glyph = glyph
+            self.update()
+
+    def _trigger_action(self) -> None:
+        action = self._action
+        if action is None:
+            return
+        try:
+            action.trigger()
+        except RuntimeError:
+            self._action = None
+        self.update()
+
+    def _is_on(self) -> bool:
+        action = self._action
+        if action is None:
+            return False
+        try:
+            return action.isCheckable() and action.isChecked()
+        except RuntimeError:
+            return False
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pal = self.palette()
+        text = pal.color(
+            QPalette.ColorGroup.Active if self.isEnabled() else QPalette.ColorGroup.Disabled,
+            QPalette.ColorRole.ButtonText,
+        )
+        rect = self.rect().adjusted(1, 0, -1, 0)
+        on = self._is_on()
+        if on or self.isDown() or (self.underMouse() and self.isEnabled()):
+            fill = pal.color(QPalette.ColorRole.Highlight if on else QPalette.ColorRole.ButtonText)
+            fill.setAlpha(70 if on else (60 if self.isDown() else 32))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 4, 4)
+        side = 14.0
+        draw_toolbar_glyph(
+            painter,
+            self._glyph,
+            QRectF(
+                (self.width() - side) / 2.0,
+                (self.height() - side) / 2.0,
+                side,
+                side,
+            ),
+            text,
+        )
+        painter.end()
+
+
+class PreviewWindowButtons(QWidget):
+    """Duplicate / Detach / Split icon buttons shown just left of Actions."""
+
+    def __init__(
+        self,
+        duplicate_action: QAction,
+        split_action: QAction,
+        parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("PreviewWindowButtons")
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(1)
+        self.duplicate_button = PreviewWindowButton("duplicate", duplicate_action, self)
+        self.detach_button = PreviewWindowButton("detach", None, self)
+        self.detach_button.setToolTip(DETACH_WINDOW_TIP)
+        self.detach_button.clicked.connect(self.toggle_detached)
+        self.split_button = PreviewWindowButton("split", split_action, self)
+        layout.addWidget(self.duplicate_button)
+        layout.addWidget(self.detach_button)
+        layout.addWidget(self.split_button)
+        self._dock: QDockWidget | None = None
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.sync_detach()
+
+    def _on_dock_floating_changed(self, *_args) -> None:
+        self.sync_detach()
+
+    def sync_detach(self) -> None:
+        """Show Detach only inside the Preview dock; flip it to Put back when floating."""
+        dock = _host_preview_dock(self)
+        if dock is not self._dock:
+            old = self._dock
+            if old is not None:
+                try:
+                    old.topLevelChanged.disconnect(self._on_dock_floating_changed)
+                except (RuntimeError, TypeError):
+                    pass
+            self._dock = dock
+            if dock is not None:
+                dock.topLevelChanged.connect(self._on_dock_floating_changed)
         floatable = dock is not None and bool(
             dock.features() & QDockWidget.DockWidgetFeature.DockWidgetFloatable
         )
-        action.setVisible(floatable)
+        self.detach_button.setVisible(floatable)
         if not floatable:
             return
         if dock.isFloating():
-            action.setText(DOCK_BACK_WINDOW_TEXT)
-            action.setToolTip("Dock Preview back into the RepeatViewer main window.")
+            self.detach_button.set_glyph("dock_back")
+            self.detach_button.setToolTip(DOCK_BACK_WINDOW_TIP)
         else:
-            action.setText(DETACH_WINDOW_TEXT)
-            action.setToolTip(
-                "Move Preview out of the main window into its own window. "
-                "Choose Actions \u2192 Put back in main window to dock it again."
-            )
+            self.detach_button.set_glyph("detach")
+            self.detach_button.setToolTip(DETACH_WINDOW_TIP)
 
-    def _toggle() -> None:
-        dock = _host_preview_dock(owner)
+    def toggle_detached(self) -> None:
+        dock = _host_preview_dock(self)
         if dock is None:
             return
-        # Let the menu close before the dock is re-parented.
         if dock.isFloating():
             QTimer.singleShot(0, lambda d=dock: dock_back_preview_dock(d))
         else:
             QTimer.singleShot(0, lambda d=dock: detach_preview_dock(d))
 
-    menu.aboutToShow.connect(_sync)
-    action.triggered.connect(_toggle)
-    menu.addAction(action)
-    _sync()
-    return action
+    def refresh(self) -> None:
+        self.split_button.update()
+        self.duplicate_button.update()
 
 
 def _add_default_fasta_tab_menu(parent_menu: QMenu) -> QAction:
@@ -756,25 +1103,20 @@ class PreviewZoomBar(QWidget):
         self._actions_menu.addAction(self._save_text_action)
         self._default_tab_sep = self._actions_menu.addSeparator()
         self._default_tab_action = _add_default_fasta_tab_menu(self._actions_menu)
+        # Duplicate / Detach / Split live as icon buttons left of Actions.
         self._duplicate_sep = self._actions_menu.addSeparator()
-        self._duplicate_action = QAction("Duplicate window", self._actions_menu)
-        self._duplicate_action.setToolTip(
-            "Open a separate Preview window for this file. "
-            "It stays open until you close it and is not replaced when you "
-            "click other sequences."
-        )
+        self._duplicate_sep.setVisible(False)
+        self._duplicate_action = QAction("Duplicate window", self)
+        self._duplicate_action.setToolTip(DUPLICATE_WINDOW_TIP)
         self._duplicate_action.triggered.connect(self.duplicate_window_requested.emit)
-        self._actions_menu.addAction(self._duplicate_action)
-        self._detach_action = _add_detach_window_action(self._actions_menu, self)
-        self._split_action = QAction("Split window", self._actions_menu)
+        self._split_action = QAction("Split window", self)
         self._split_action.setCheckable(True)
-        self._split_action.setToolTip(
-            "Show this file in two side-by-side panes inside Preview. "
-            "Right-click Text / Overview / Dotplot to open that tab in the "
-            "other pane. Choose again to close the split."
-        )
+        self._split_action.setToolTip(SPLIT_WINDOW_TIP)
         self._split_action.triggered.connect(self.split_window_requested.emit)
-        self._actions_menu.addAction(self._split_action)
+        self._window_buttons = PreviewWindowButtons(
+            self._duplicate_action, self._split_action, self
+        )
+        layout.addWidget(self._window_buttons)
         self._actions_btn.setMenu(self._actions_menu)
         layout.addWidget(self._actions_btn)
         self._actions_visible = True
@@ -795,6 +1137,7 @@ class PreviewZoomBar(QWidget):
         """Show or hide the Actions button (off in duplicated Preview windows)."""
         self._actions_visible = bool(visible)
         self._actions_btn.setVisible(self._actions_visible)
+        self._window_buttons.setVisible(self._actions_visible)
 
     def set_split_checked(self, checked: bool) -> None:
         action = getattr(self, "_split_action", None)
@@ -807,6 +1150,12 @@ class PreviewZoomBar(QWidget):
         except RuntimeError:
             # The menu action is already deleted (window teardown).
             self._split_action = None
+        buttons = getattr(self, "_window_buttons", None)
+        if buttons is not None:
+            try:
+                buttons.refresh()
+            except RuntimeError:
+                pass
 
     def set_chrome_mode(self, mode: str) -> None:
         """Configure title-bar chrome for the active preview kind.
@@ -851,7 +1200,7 @@ class PreviewZoomBar(QWidget):
             or self._save_text_action.isVisible()
         )
         self._default_tab_sep.setVisible(show_tab and something_above)
-        self._duplicate_sep.setVisible(show_tab or something_above)
+        self._duplicate_sep.setVisible(False)
 
     def set_multi_fasta_default_tabs(self, enabled: bool) -> None:
         """Multi-seq: Default preview tab is Text / Overview / Dotplot (Self)."""
@@ -983,6 +1332,7 @@ class AnnotationZoomBar(QWidget):
     coverage_requested = Signal()
     # Overview toolbar "Ann": show/hide every annotation track at once.
     annotations_toggled = Signal(bool)
+    save_requested = Signal()
     extract_requested = Signal()  # kept for callers; Extract is not on this bar
     filter_text_changed = Signal(str)
     filter_return_pressed = Signal()
@@ -1050,7 +1400,10 @@ class AnnotationZoomBar(QWidget):
         )
         apply_annotation_zoom_slider_style(self._zoom_slider)
 
+        # No "Position:" label (qian): the two boxes and "to" explain themselves;
+        # the tooltips carry the meaning. Kept as a hidden widget for callers.
         self._pos_label = QLabel("Position:", self._overview_host)
+        self._pos_label.hide()
         self._pos_start = NoWheelSpinBox(self._overview_host)
         self._pos_start.setMinimum(1)
         self._pos_start.setMaximum(1)
@@ -1061,7 +1414,9 @@ class AnnotationZoomBar(QWidget):
         style_compact_spin(self._pos_start)
         self._pos_start.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._pos_start.setGroupSeparatorShown(True)
-        self._pos_start.setToolTip("1-based start position (column)")
+        self._pos_start.setToolTip(
+            "Position from: 1-based start column. Select zooms to this range."
+        )
         self._pos_start.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._to_label = QLabel("to", self._overview_host)
@@ -1075,7 +1430,9 @@ class AnnotationZoomBar(QWidget):
         style_compact_spin(self._pos_end)
         self._pos_end.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._pos_end.setGroupSeparatorShown(True)
-        self._pos_end.setToolTip("1-based end position (column)")
+        self._pos_end.setToolTip(
+            "Position to: 1-based end column. Select zooms to this range."
+        )
         self._pos_end.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         # Shared Select / Fit widths with single-seq AnnotationMapToolbar.
@@ -1155,6 +1512,26 @@ class AnnotationZoomBar(QWidget):
         feat_btn.toggled.connect(self.annotations_toggled.emit)
         self._annotations_btn = feat_btn
 
+        save_btn = QPushButton("Save", self._overview_host)
+        save_btn.setFixedHeight(_OVERVIEW_SELECT_FIT_HEIGHT)
+        style_compact_button(save_btn)
+        save_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        save_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        save_btn.setToolTip(
+            "Save annotations to the .seqmap_RV.json next to the FASTA."
+        )
+        save_btn.clicked.connect(self.save_requested.emit)
+        self._save_btn = save_btn
+
+        # Icon-only (name + explanation in the tooltip).
+        make_toolbar_icon_button(select_btn, "select", "Select")
+        make_toolbar_icon_button(fit_btn, "fit", "Fit")
+        make_toolbar_icon_button(clean_btn, "clean", "Clean")
+        make_toolbar_icon_button(consensus_btn, "cons", "Consensus")
+        make_toolbar_icon_button(feat_btn, "ann", "Annotations")
+        make_toolbar_icon_button(save_btn, "save", "Save")
+        self._save_dirty = False
+
         # Hidden: overview name jump still available via bind API / Find.
         self._name_filter = QLineEdit(self._overview_host)
         self._name_filter.setObjectName("FileFilter")
@@ -1176,7 +1553,6 @@ class AnnotationZoomBar(QWidget):
             zoom_out,
             zoom_in,
             self._zoom_slider,
-            self._pos_label,
             self._pos_start,
             self._to_label,
             self._pos_end,
@@ -1186,6 +1562,7 @@ class AnnotationZoomBar(QWidget):
             consensus_btn,
             coverage_btn,
             feat_btn,
+            save_btn,
         ):
             ov.addWidget(w, 0, Qt.AlignmentFlag.AlignVCenter)
         # Left-pack controls; sequence count sits on the right after stretch.
@@ -1207,7 +1584,6 @@ class AnnotationZoomBar(QWidget):
                 [zoom_in],
                 [self._zoom_slider],
                 [
-                    self._pos_label,
                     self._pos_start,
                     self._to_label,
                     self._pos_end,
@@ -1218,6 +1594,7 @@ class AnnotationZoomBar(QWidget):
                 [consensus_btn],
                 [coverage_btn],
                 [feat_btn],
+                [save_btn],
                 [self._sequence_count_label],
             ],
             spacing=6,
@@ -1239,25 +1616,18 @@ class AnnotationZoomBar(QWidget):
         )
         self._actions_menu = QMenu(self._actions_btn)
         self._default_tab_action = _add_default_fasta_tab_menu(self._actions_menu)
-        self._actions_menu.addSeparator()
-        self._duplicate_action = QAction("Duplicate window", self._actions_menu)
-        self._duplicate_action.setToolTip(
-            "Open a separate Preview window for this file. "
-            "It stays open until you close it and is not replaced when you "
-            "click other sequences."
-        )
+        # Duplicate / Detach / Split live as icon buttons left of Actions.
+        self._duplicate_action = QAction("Duplicate window", self)
+        self._duplicate_action.setToolTip(DUPLICATE_WINDOW_TIP)
         self._duplicate_action.triggered.connect(self.duplicate_window_requested.emit)
-        self._actions_menu.addAction(self._duplicate_action)
-        self._detach_action = _add_detach_window_action(self._actions_menu, self)
-        self._split_action = QAction("Split window", self._actions_menu)
+        self._split_action = QAction("Split window", self)
         self._split_action.setCheckable(True)
-        self._split_action.setToolTip(
-            "Show this file in two side-by-side panes inside Preview. "
-            "Right-click Text / Overview / Dotplot to open that tab in the "
-            "other pane. Choose again to close the split."
-        )
+        self._split_action.setToolTip(SPLIT_WINDOW_TIP)
         self._split_action.triggered.connect(self.split_window_requested.emit)
-        self._actions_menu.addAction(self._split_action)
+        self._window_buttons = PreviewWindowButtons(
+            self._duplicate_action, self._split_action, self
+        )
+        layout.addWidget(self._window_buttons, 0, Qt.AlignmentFlag.AlignVCenter)
         self._actions_btn.setMenu(self._actions_menu)
         layout.addWidget(self._actions_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self._actions_visible = True
@@ -1301,6 +1671,9 @@ class AnnotationZoomBar(QWidget):
             not self._overview_mode or bool(self._force_actions_in_overview)
         )
         self._actions_btn.setVisible(show)
+        buttons = getattr(self, "_window_buttons", None)
+        if buttons is not None:
+            buttons.setVisible(show)
 
     def set_split_checked(self, checked: bool) -> None:
         action = getattr(self, "_split_action", None)
@@ -1313,6 +1686,12 @@ class AnnotationZoomBar(QWidget):
         except RuntimeError:
             # The menu action is already deleted (window teardown).
             self._split_action = None
+        buttons = getattr(self, "_window_buttons", None)
+        if buttons is not None:
+            try:
+                buttons.refresh()
+            except RuntimeError:
+                pass
 
     def set_msa_mode(self, enabled: bool) -> None:
         """Show alignment-only actions only for a genuine aligned MSA."""
@@ -1334,6 +1713,25 @@ class AnnotationZoomBar(QWidget):
             self._consensus_btn.setVisible(visible)
             self._coverage_btn.setVisible(visible and self._coverage_btn_offered)
             self._annotations_btn.setVisible(self._overview_mode)
+
+    def set_save_state(self, dirty: bool, tooltip: str = "") -> None:
+        """Show unsaved changes as a dot on the Save icon (no signal)."""
+        btn = getattr(self, "_save_btn", None)
+        if btn is None:
+            return
+        dirty = bool(dirty)
+        try:
+            if dirty != self._save_dirty:
+                self._save_dirty = dirty
+                btn.setIcon(toolbar_glyph_icon("save_dirty" if dirty else "save"))
+            name = "Save (unsaved changes)" if dirty else "Save"
+            btn.setAccessibleName("Save")
+            btn.setToolTip(f"{name}\n{tooltip}" if tooltip else name)
+        except RuntimeError:
+            return
+
+    def is_save_dirty(self) -> bool:
+        return bool(getattr(self, "_save_dirty", False))
 
     def set_annotations_shown(self, shown: bool) -> None:
         """Reflect the bound panel's show-all-annotations state (no signal)."""

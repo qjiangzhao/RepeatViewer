@@ -472,3 +472,309 @@ def read_blast_subject_ids(path: Path) -> BlastSubjects:
             return _read_tabular(handle, fmt)
     except OSError as exc:
         raise BlastOutputError(f"Could not read {path.name}: {exc}") from exc
+
+
+# --------------------------------------------------------------------------
+# Hit regions (subject coordinates)
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class BlastHit:
+    """One HSP on a subject. ``start``/``end`` are 1-based inclusive with
+    ``start <= end``; both are 0 when the format carries no subject
+    coordinates (SAM, text reports -outfmt 1-4)."""
+
+    query: str
+    subject: str
+    start: int = 0
+    end: int = 0
+    strand: str = "+"
+    evalue: str = ""
+    bitscore: str = ""
+    pident: str = ""
+
+
+_COMMENT_COLUMNS = {
+    "query": ("query id", "query acc.ver", "query acc.", "query acc", "query seq-id"),
+    "sstart": ("s. start",),
+    "send": ("s. end",),
+    "evalue": ("evalue",),
+    "bitscore": ("bit score",),
+    "pident": ("% identity",),
+}
+_HEADER_COLUMNS = {
+    "query": ("qseqid", "qaccver", "qacc", "query", "query_id"),
+    "sstart": ("sstart", "s_start", "subject_start"),
+    "send": ("send", "s_end", "subject_end"),
+    "evalue": ("evalue",),
+    "bitscore": ("bitscore", "bit_score"),
+    "pident": ("pident", "identity"),
+}
+_STD_COLUMNS = {"query": 0, "pident": 2, "sstart": 8, "send": 9, "evalue": 10, "bitscore": 11}
+
+
+def _columns(names: list[str], table: dict[str, tuple[str, ...]]) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for key, options in table.items():
+        for option in options:
+            if option in names:
+                found[key] = names.index(option)
+                break
+    return found
+
+
+def _hit(query: str, subject: str, a: object, b: object, *, minus: bool = False,
+         evalue: object = "", bitscore: object = "", pident: object = "") -> BlastHit:
+    try:
+        x, y = int(str(a)), int(str(b))
+    except (TypeError, ValueError):
+        x = y = 0
+    strand = "-" if (minus or (x and y and x > y)) else "+"
+    lo, hi = (min(x, y), max(x, y)) if x and y else (0, 0)
+    def text(v: object) -> str:
+        return "" if v is None else str(v)
+
+    return BlastHit(_first_word(query), _first_word(subject), lo, hi, strand,
+                    text(evalue), text(bitscore), text(pident))
+
+
+def _hits_tabular(lines: Iterable[str], fmt: str) -> Iterator[BlastHit]:
+    subject_col: int | None = None
+    cols: dict[str, int] = {}
+    delimiter: str | None = "," if fmt == FMT_CSV else None
+    decided = False
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        if not line.strip():
+            continue
+        if line.startswith("#"):
+            match = re.match(r"^#\s*Fields:\s*(.*)$", line)
+            if match:
+                names = [f.strip().lower() for f in match.group(1).split(",")]
+                subject_col = next(
+                    (names.index(w) for w in _COMMENT_SUBJECT_FIELDS if w in names), None
+                )
+                if subject_col is None:
+                    raise BlastOutputError("The table has no subject column.")
+                cols = _columns(names, _COMMENT_COLUMNS)
+                decided = True
+            continue
+        if delimiter is None and fmt != FMT_CSV:
+            delimiter = "\t" if "\t" in line else None
+        fields = _split(line, delimiter)
+        if not decided:
+            decided = True
+            header_col = _header_subject_column(fields)
+            if header_col is not None:
+                subject_col = header_col
+                names = [f.strip().strip("#").strip().lower() for f in fields]
+                cols = _columns(names, _HEADER_COLUMNS)
+                continue
+            subject_col = 1
+            cols = dict(_STD_COLUMNS) if _looks_like_std_row(fields, strict=True) else {"query": 0}
+
+        def get(key: str) -> str:
+            i = cols.get(key)
+            return fields[i] if i is not None and i < len(fields) else ""
+
+        if subject_col is not None and len(fields) > subject_col:
+            yield _hit(get("query"), fields[subject_col], get("sstart"), get("send"),
+                       evalue=get("evalue"), bitscore=get("bitscore"), pident=get("pident"))
+
+
+def _hits_pairwise(lines: Iterable[str]) -> Iterator[BlastHit]:
+    query = subject = ""
+    hsp: dict | None = None
+
+    def flush():
+        if hsp is not None and subject:
+            return _hit(query, subject, hsp.get("a", 0), hsp.get("b", 0),
+                        minus=hsp.get("minus", False), evalue=hsp.get("evalue", ""),
+                        bitscore=hsp.get("bits", ""))
+        return None
+
+    summary: list[str] = []
+    in_summary = started = False
+    any_subject = False
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        if line.startswith("Query="):
+            done = flush()
+            if done:
+                yield done
+            hsp, subject = None, ""
+            query = line[6:].strip()
+            continue
+        if line.startswith(">"):
+            done = flush()
+            if done:
+                yield done
+            hsp, subject, any_subject = None, _first_word(line[1:]), True
+            continue
+        if line.startswith("Sequences producing significant alignments"):
+            in_summary, started = True, False
+            continue
+        if in_summary:
+            if not line.strip():
+                if started:
+                    in_summary = False
+                continue
+            started = True
+            summary.append((query, _first_word(line)))
+            continue
+        stripped = line.strip()
+        if stripped.startswith("Score =") and subject:
+            done = flush()
+            if done:
+                yield done
+            hsp = {}
+            m = re.search(r"([\d.]+)\s*bits", stripped)
+            if m:
+                hsp["bits"] = m.group(1)
+            m = re.search(r"Expect(?:\(\d+\))?\s*=\s*(\S+)", stripped)
+            if m:
+                hsp["evalue"] = m.group(1).rstrip(",")
+        elif hsp is not None and stripped.startswith("Strand=") and stripped.endswith("Minus"):
+            hsp["minus"] = True
+        elif hsp is not None and stripped.startswith("Sbjct"):
+            parts = stripped.split()
+            if len(parts) >= 4:
+                try:
+                    a, b = int(parts[1]), int(parts[-1])
+                except ValueError:
+                    continue
+                hsp.setdefault("a", a)
+                hsp["b"] = b
+    done = flush()
+    if done:
+        yield done
+    if not any_subject:  # -outfmt 1-4: names only
+        for q, s in summary:
+            yield BlastHit(_first_word(q), s)
+
+
+def _hits_xml(path: Path, fmt: str) -> Iterator[BlastHit]:
+    query = ""
+    try:
+        with _open_text(path) as handle:
+            for _event, elem in ET.iterparse(handle, events=("end",)):
+                tag = _local(elem.tag)
+                if tag in ("Iteration_query-def", "query-title"):
+                    query = elem.text or ""
+                elif fmt == FMT_XML and tag == "Hit":
+                    vals = {_local(c.tag): c for c in elem}
+                    name = _subject_name(getattr(vals.get("Hit_id"), "text", "") or "",
+                                         getattr(vals.get("Hit_def"), "text", "") or "")
+                    hsps = vals.get("Hit_hsps")
+                    for hsp in (hsps if hsps is not None else []):
+                        h = {_local(c.tag): (c.text or "") for c in hsp}
+                        try:
+                            minus = int(h.get("Hsp_hit-frame", "1") or 1) < 0
+                        except ValueError:
+                            minus = False
+                        ident, length = h.get("Hsp_identity", ""), h.get("Hsp_align-len", "")
+                        pident = (f"{100 * int(ident) / int(length):.3f}"
+                                  if ident.isdigit() and length.isdigit() and int(length) else "")
+                        yield _hit(query, name, h.get("Hsp_hit-from"), h.get("Hsp_hit-to"),
+                                   minus=minus, evalue=h.get("Hsp_evalue", ""),
+                                   bitscore=h.get("Hsp_bit-score", ""), pident=pident)
+                    elem.clear()
+                elif fmt == FMT_XML2 and tag == "Hit":
+                    hit_id = hit_def = ""
+                    for node in elem.iter():
+                        if _local(node.tag) == "HitDescr":
+                            for child in node:
+                                if _local(child.tag) == "id":
+                                    hit_id = child.text or ""
+                                elif _local(child.tag) == "title":
+                                    hit_def = child.text or ""
+                            break
+                    name = _subject_name(hit_id, hit_def)
+                    for node in elem.iter():
+                        if _local(node.tag) != "Hsp":
+                            continue
+                        h = {_local(c.tag): (c.text or "") for c in node}
+                        yield _hit(query, name, h.get("hit-from"), h.get("hit-to"),
+                                   minus=h.get("hit-strand", "") == "minus",
+                                   evalue=h.get("evalue", ""), bitscore=h.get("bit-score", ""))
+                    elem.clear()
+    except ET.ParseError as exc:
+        raise BlastOutputError(f"Could not read the BLAST XML: {exc}") from exc
+
+
+def _json_searches(node) -> Iterator[dict]:
+    if isinstance(node, dict):
+        if isinstance(node.get("hits"), list):
+            yield node
+        for key, value in node.items():
+            if key != "hits":
+                yield from _json_searches(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _json_searches(value)
+
+
+def _hits_json(path: Path) -> Iterator[BlastHit]:
+    try:
+        with _open_text(path) as handle:
+            data = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise BlastOutputError(f"Could not read the BLAST JSON: {exc}") from exc
+    for search in _json_searches(data):
+        query = str(search.get("query_title") or search.get("query_id") or "")
+        for hit in search["hits"]:
+            if not isinstance(hit, dict):
+                continue
+            desc = (hit.get("description") or [{}])[0] or {}
+            name = _subject_name(str(desc.get("id", "")), str(desc.get("title", "")))
+            for hsp in hit.get("hsps") or []:
+                ident, length = hsp.get("identity"), hsp.get("align_len")
+                pident = f"{100 * ident / length:.3f}" if ident and length else ""
+                yield _hit(query, name, hsp.get("hit_from"), hsp.get("hit_to"),
+                           minus=hsp.get("hit_strand") == "Minus",
+                           evalue=hsp.get("evalue", ""), bitscore=hsp.get("bit_score", ""),
+                           pident=pident)
+
+
+def _hits_sam(lines: Iterable[str]) -> Iterator[BlastHit]:
+    for raw in lines:
+        if raw.startswith("@") or not raw.strip():
+            continue
+        fields = raw.rstrip("\r\n").split("\t")
+        if len(fields) >= 3:
+            yield BlastHit(fields[2], fields[0])
+
+
+def iter_blast_hits(path: Path) -> Iterator[BlastHit]:
+    """Every HSP in BLAST output of any -outfmt, in file order."""
+    path = Path(path).expanduser()
+    try:
+        head = _head(path)
+    except OSError as exc:
+        raise BlastOutputError(f"Could not read {path.name}: {exc}") from exc
+    fmt = detect_format(head)
+    if fmt is None:
+        if not head.strip():
+            raise BlastOutputError(f"{path.name} is empty (BLAST found no hits).")
+        raise BlastOutputError(f"{path.name} does not look like BLAST output.")
+    parts = _index_parts(path, fmt, head) if fmt in (FMT_JSON, FMT_XML2) else None
+    if parts is not None:
+        for part in parts:
+            if not part.is_file():
+                raise BlastOutputError(f"{path.name} lists a missing file: {part.name}")
+            yield from iter_blast_hits(part)
+        return
+    if fmt in (FMT_XML, FMT_XML2):
+        yield from _hits_xml(path, fmt)
+        return
+    if fmt == FMT_JSON:
+        yield from _hits_json(path)
+        return
+    with _open_text(path) as handle:
+        if fmt == FMT_PAIRWISE:
+            yield from _hits_pairwise(handle)
+        elif fmt == FMT_SAM:
+            yield from _hits_sam(handle)
+        else:
+            yield from _hits_tabular(handle, fmt)

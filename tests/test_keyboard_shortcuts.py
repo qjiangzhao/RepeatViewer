@@ -103,3 +103,96 @@ def test_main_window_keys(app, tmp_path: Path, monkeypatch) -> None:
     assert window._keyboard_shortcuts_dialog.isVisible()
     window._keyboard_shortcuts_dialog.close()
     window.close()
+
+
+def test_panel_section_names(app) -> None:
+    dialog = KeyboardShortcutsDialog()
+    text = dialog._view.toPlainText()
+    assert "Files and folders panel" in text
+    assert "Preview panel" in text
+    assert "Preview panel: MSA and multi-sequence view" in text
+    assert "Replace with Gaps - (selected sequences, region or columns; MSA)" in text
+
+
+def _msa_panel(tmp_path: Path):
+    from repeatviewer.widgets.multi_sequence_overview import MultiSequenceOverviewPanel
+
+    path = tmp_path / "aln.fa"
+    path.write_text(">seqA\nACGTACGTAC\n>seqB\nACGTAAGTAC\n>seqC\nTTGTACGTAC\n")
+    panel = MultiSequenceOverviewPanel(path)
+    panel.resize(800, 400)
+    panel.load_path(path, msa_mode=True)
+    return panel
+
+
+def test_msa_menu_shows_keys(app, tmp_path: Path) -> None:
+    from repeatviewer.keyboard_shortcuts import (
+        SEQ_COPY_UNGAPPED_KEY,
+        SEQ_EXTRACT_KEY,
+        SEQ_EXTRACT_UNGAPPED_KEY,
+        fill_gaps_key,
+    )
+
+    panel = _msa_panel(tmp_path)
+    panel._bars.set_selected_rows([1])
+    menu = panel._build_overview_context_menu()
+    actions = {a.text(): a for a in menu.actions() if a.text()}
+    expected = {
+        "Rename sequence": QKeySequence("F2"),
+        "Copy Sequence": QKeySequence(QKeySequence.StandardKey.Copy),
+        "Copy Sequence without gap": QKeySequence(SEQ_COPY_UNGAPPED_KEY),
+        "Extract Sequence": QKeySequence(SEQ_EXTRACT_KEY),
+        "Extract Sequence without gap": QKeySequence(SEQ_EXTRACT_UNGAPPED_KEY),
+        "Delete": QKeySequence(panel_delete_key()),
+        "Replace with Gaps -": QKeySequence(fill_gaps_key()),
+    }
+    for label, seq in expected.items():
+        assert actions[label].shortcut() == seq, label
+        assert actions[label].isShortcutVisibleInContextMenu(), label
+    assert actions["Replace with Gaps -"].isEnabled()
+    panel.close()
+
+
+def _press(widget, key, mods) -> None:
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+
+    QApplication.sendEvent(widget, QKeyEvent(QEvent.Type.KeyPress, key, mods))
+
+
+def test_msa_keys_copy_extract_and_fill(app, tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtCore import Qt
+
+    panel = _msa_panel(tmp_path)
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    alt = Qt.KeyboardModifier.AltModifier
+
+    panel._bars.set_selected_rows([0])
+    QApplication.clipboard().clear()
+    _press(panel._bars, Qt.Key.Key_C, ctrl)
+    assert QApplication.clipboard().text().startswith(">seqA")
+
+    calls = []
+    monkeypatch.setattr(panel, "_extract_selection", lambda **kw: calls.append(kw))
+    _press(panel._names, Qt.Key.Key_E, ctrl)
+    _press(panel._names, Qt.Key.Key_E, ctrl | alt)
+    assert calls == [{}, {"without_gaps": True}]
+
+    renamed = []
+    monkeypatch.setattr(panel, "_rename_selected_sequence", lambda: renamed.append(1))
+    _press(panel._bars, Qt.Key.Key_F2, Qt.KeyboardModifier.NoModifier)
+    assert renamed == [1]
+
+    # Plain letters still edit, so nothing is taken when no Ctrl is held.
+    event_calls = len(calls)
+    _press(panel._bars, Qt.Key.Key_E, Qt.KeyboardModifier.NoModifier)
+    assert len(calls) == event_calls
+
+    # Replace with Gaps - keeps the alignment width.
+    panel._bars.set_selected_rows([])
+    panel._bars.set_region_selection(2, 4)
+    width = panel._bars.max_length()
+    panel._fill_selection_with_gaps()
+    assert panel._bars.max_length() == width
+    assert any("-" in s for s in panel._bars.msa_sequences())
+    panel.close()

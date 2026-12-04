@@ -131,27 +131,32 @@ Picks records out of a multi-FASTA.
 - **Copy annotations for extracted sequences**: the features of each record go
   with it.
 
-### Extract Subject Sequences from BLAST Hit Table
+### Extract Sequences from GFF/GTF/BED/BLAST
 
-Select a BLAST result and choose this item (also on the file's right-click
-menu) to pull the subject sequences it hit out of the FASTA the search ran
-against. Each subject is listed once, ready in the **From ID list** tab of
-Extract Sequences. The FASTA is found from the link RepeatViewer writes next
-to BLAST results, then from the project genome; only if both are missing are
-you asked for it. With nothing selected, you are asked for the BLAST file.
+One window cuts sequences out of a genome from an annotation (GFF3, GTF, BED)
+or from BLAST output. Choose it from the Sequence menu, or right-click one of
+those files and choose **Extract Sequences…**. The genome opens on the Manage
+Database reference genome (for RepeatViewer BLAST results, on the FASTA the
+search ran against); **Manage Database** under it adds or picks another one.
 
-Any BLAST+ output format works:
+Each sequence is named `chrom:start-end(strand)` with a 0-based start, the same
+as `bedtools getfasta -s`, so **MSA Extend** can extend it. Output matches
+bedtools: minus-strand features are reverse-complemented, flanks stop at
+sequence ends like `bedtools slop`, joined pieces match `getfasta -split`.
 
-| `-outfmt` | Format | Subject read from |
-|-----------|--------|-------------------|
-| 6, 7, 10 | Tabular, commented tabular, CSV | `sseqid` column (found from the `# Fields:` line or a header row; otherwise column 2) |
-| 0–4 | Text report | `>` lines, or the hit summary |
-| 5, 14, 16 | XML, XML2 | hit id (or the first word of the hit title) |
-| 13, 15 | JSON | hit description id |
-| 17 | SAM | read name column |
+| Setting | Meaning |
+|---------|---------|
+| Feature types | Gene, Transcript, Exon, CDS, UTR found in the file; files without gene features list their own types |
+| BLAST hits | **Hit regions** (the aligned part of each subject) or **Whole subject sequences** (each subject hit, once) |
+| Attribute filter | `key=value1, value2`, e.g. `gene_biotype=protein_coding` or, for BLAST, `query=q1` |
+| Label sequences by | Text written after the location, e.g. gene ID or the BLAST query |
+| Upstream / Downstream flank | Extra bases, strand aware |
+| Join exon / CDS / UTR pieces | One spliced sequence per transcript |
 
-RepeatViewer's own `_bn.txt` tables, gzipped files and the index file that
-`-outfmt 13` / `14` write next to their per-query files all work too.
+BLAST output can be any `-outfmt`: tabular 6, 7 and 10 (any column order when
+a `# Fields:` line or header row names the columns), text reports 0–4, XML 5,
+14 and 16, JSON 13 and 15, and SAM 17. SAM and text reports 1–4 carry no
+subject positions, so only whole subject sequences can be extracted from them.
 
 ### Reverse Complement
 

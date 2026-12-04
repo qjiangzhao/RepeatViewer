@@ -402,8 +402,10 @@ class PreviewSplitWindow(QWidget):
 
     closeSplitRequested = Signal()
 
+    # A normal window, not Qt.Tool: on macOS Tool windows are utility panels
+    # with smaller close/minimize/zoom buttons than the main window.
     _WINDOW_FLAGS = (
-        Qt.WindowType.Tool
+        Qt.WindowType.Window
         | Qt.WindowType.CustomizeWindowHint
         | Qt.WindowType.WindowTitleHint
         | Qt.WindowType.WindowSystemMenuHint

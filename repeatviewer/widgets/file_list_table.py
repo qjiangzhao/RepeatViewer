@@ -37,7 +37,6 @@ from repeatviewer.backends.blast_genome_plot import (
     is_te_hit_table_file,
 )
 from repeatviewer.backends.annotation_extract import is_extractable_annotation
-from repeatviewer.backends.blast_hit_subjects import looks_like_blast_output
 from repeatviewer.backends.cyto_images import image_count_for_sequence
 from repeatviewer.keyboard_shortcuts import (
     DELETE_FILES_KEY,
@@ -1397,14 +1396,10 @@ class FileListTableWidget(QTableWidget):
                                 "TE Density Plot",
                                 lambda bt=blast_txt: self.blast_genome_map_requested.emit(bt),
                             )
-                    if is_blast_table_file(path) or looks_like_blast_output(path):
+                    if is_blast_table_file(path) or is_extractable_annotation(path):
+                        # GFF / GTF / BED / BLAST output (any -outfmt): one window.
                         menu.addAction(
-                            "Extract Subject Sequences",
-                            lambda bt=path: self.extract_hit_subjects_requested.emit(bt),
-                        )
-                    if is_extractable_annotation(path):
-                        menu.addAction(
-                            "Extract Sequences from Annotation…",
+                            "Extract Sequences…",
                             lambda a=path: self.extract_annotation_sequences_requested.emit(a),
                         )
                     if is_te_hit_table_file(path):
