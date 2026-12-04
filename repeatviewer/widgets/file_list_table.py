@@ -36,6 +36,8 @@ from repeatviewer.backends.blast_genome_plot import (
     is_blast_table_file,
     is_te_hit_table_file,
 )
+from repeatviewer.backends.annotation_extract import is_extractable_annotation
+from repeatviewer.backends.blast_hit_subjects import looks_like_blast_output
 from repeatviewer.backends.cyto_images import image_count_for_sequence
 from repeatviewer.keyboard_shortcuts import (
     DELETE_FILES_KEY,
@@ -198,6 +200,7 @@ class FileListTableWidget(QTableWidget):
     separate_fasta_subfolders_requested = Signal(Path)
     extract_sequences_requested = Signal(Path)      # pick records out of one file
     extract_hit_subjects_requested = Signal(Path)  # hit table -> subject sequences
+    extract_annotation_sequences_requested = Signal(Path)  # GFF/GTF/BED -> FASTA
     group_sequences_requested = Signal(list)        # combine several files
     new_folder_with_files_requested = Signal(list)  # copy selection into a new folder
     blast_genome_map_requested = Signal(Path)
@@ -1394,10 +1397,15 @@ class FileListTableWidget(QTableWidget):
                                 "TE Density Plot",
                                 lambda bt=blast_txt: self.blast_genome_map_requested.emit(bt),
                             )
-                    if is_blast_table_file(path):
+                    if is_blast_table_file(path) or looks_like_blast_output(path):
                         menu.addAction(
                             "Extract Subject Sequences",
                             lambda bt=path: self.extract_hit_subjects_requested.emit(bt),
+                        )
+                    if is_extractable_annotation(path):
+                        menu.addAction(
+                            "Extract Sequences from Annotation…",
+                            lambda a=path: self.extract_annotation_sequences_requested.emit(a),
                         )
                     if is_te_hit_table_file(path):
                         menu.addAction(

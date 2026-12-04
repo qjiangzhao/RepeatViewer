@@ -131,13 +131,27 @@ Picks records out of a multi-FASTA.
 - **Copy annotations for extracted sequences**: the features of each record go
   with it.
 
-### Extract subject sequences from hit table
+### Extract Subject Sequences from BLAST Hit Table
 
-Select a BLAST hit table (`_bn.txt`) and choose this item (also on the table's
-right-click menu) to cut the hit regions out of the genome the search ran
-against. The genome is found from the link RepeatViewer writes next to BLAST
-results, then from the project genome; only if both are missing are you asked
-for it.
+Select a BLAST result and choose this item (also on the file's right-click
+menu) to pull the subject sequences it hit out of the FASTA the search ran
+against. Each subject is listed once, ready in the **From ID list** tab of
+Extract Sequences. The FASTA is found from the link RepeatViewer writes next
+to BLAST results, then from the project genome; only if both are missing are
+you asked for it. With nothing selected, you are asked for the BLAST file.
+
+Any BLAST+ output format works:
+
+| `-outfmt` | Format | Subject read from |
+|-----------|--------|-------------------|
+| 6, 7, 10 | Tabular, commented tabular, CSV | `sseqid` column (found from the `# Fields:` line or a header row; otherwise column 2) |
+| 0–4 | Text report | `>` lines, or the hit summary |
+| 5, 14, 16 | XML, XML2 | hit id (or the first word of the hit title) |
+| 13, 15 | JSON | hit description id |
+| 17 | SAM | read name column |
+
+RepeatViewer's own `_bn.txt` tables, gzipped files and the index file that
+`-outfmt 13` / `14` write next to their per-query files all work too.
 
 ### Reverse Complement
 

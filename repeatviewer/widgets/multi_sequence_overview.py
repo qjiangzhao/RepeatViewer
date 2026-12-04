@@ -65,6 +65,7 @@ from PySide6.QtWidgets import (
 )
 
 from repeatviewer.backends.annotation_colors import similarity_database_color
+from repeatviewer.widgets.selected_inputs_label import set_fixed_selected_inputs
 from repeatviewer.backends.auto_annotation import AutoAnnotationMode
 from repeatviewer.backends.auto_annotation_settings import (
     load_auto_annotation_settings,
@@ -9823,6 +9824,8 @@ class MultiSequenceOverviewPanel(QWidget):
             return
         opts = load_msa_clean_options()
         dialog = MsaCleanParamsDialog(initial=opts, parent=self)
+        # Cleans this alignment, not the Files-panel selection.
+        set_fixed_selected_inputs(dialog, [self._path])
         if not dialog.exec():
             return
         opts = dialog.options()

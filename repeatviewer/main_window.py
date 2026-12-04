@@ -457,6 +457,13 @@ from repeatviewer.backends.blast_genome_plot import (
     TE_INPUT_KIND_CONSENSUS,
     TE_INPUT_KIND_MASKING,
 )
+from repeatviewer.backends.blast_hit_subjects import (
+    BLAST_OUTPUT_SUFFIXES,
+    BlastOutputError,
+    looks_like_blast_output,
+    read_blast_subject_ids,
+    resolve_ordinal_ids,
+)
 from repeatviewer.backends.te_abundance_plot import (
     te_abundance_plot_html_path_for_sources,
     write_te_abundance_plot_html,
@@ -702,6 +709,11 @@ from repeatviewer.widgets.file_list_table import (
 )
 from repeatviewer.widgets.preview_tabs import PreviewTabWidget, is_previewable_file, preview_path_priority
 from repeatviewer.widgets.task_progress import TaskProgressPanel
+from repeatviewer.widgets.selected_inputs_label import (
+    notify_selection_changed as _notify_selected_inputs_changed,
+    set_fixed_selected_inputs as _set_fixed_selected_inputs,
+    set_selection_provider as _set_selected_inputs_provider,
+)
 from repeatviewer.widgets.database_index_runner import DatabaseIndexRunner
 
 ROLE_PATH = Qt.ItemDataRole.UserRole
@@ -751,7 +763,6 @@ _EXTRACT_PICK_LIST_MAX_RECORDS = 10_000
 # Confirm before scattering this many single-sequence files into a folder.
 _EXTRACT_MANY_FILES_WARNING = 200
 # sseqid in a RepeatViewer BLAST table: the genome sequence that was hit.
-_BLAST_SUBJECT_COLUMN = 2
 
 
 def _is_extract_source(path: Path) -> bool:
@@ -3070,6 +3081,7 @@ class MainWindow(
         self._blast_params_dialog = None
         self._hmmer_params_dialog = None
         self._samtools_params_dialog = None
+        self._annotation_extract_dialog = None
         self._add_blast_database_dialog = None
         self._command_plugin_dialog: CommandPluginDesignerDialog | None = None
         self._plugin_run_dialog: UserCommandRunDialog | None = None
@@ -3077,6 +3089,11 @@ class MainWindow(
         self._blast_options = load_blast_options()
         self._hmmer_options = load_hmmer_options()
         self._samtools_options = load_samtools_options()
+        from repeatviewer.views.annotation_extract_dialog import (
+            load_annotation_extract_settings,
+        )
+
+        self._annotation_extract_settings = load_annotation_extract_settings()
         self._fastga_options = load_fastga_options()
         self._tree_options = load_tree_options()
         self._map_options = load_map_options()
@@ -3138,6 +3155,11 @@ class MainWindow(
         self._selection_preview_timer.setSingleShot(True)
         self._selection_preview_timer.setInterval(250)
         self._selection_preview_timer.timeout.connect(self._refresh_selection_preview)
+        # "Use selected sequences" lists in tool windows follow the Files panel.
+        self._selected_inputs_timer = QTimer(self)
+        self._selected_inputs_timer.setSingleShot(True)
+        self._selected_inputs_timer.setInterval(60)
+        self._selected_inputs_timer.timeout.connect(_notify_selected_inputs_changed)
         self._selection_preview_limit_note: str | None = None
         # Files shown in the last combined view; a refresh only acts when the
         # set changes, so a tool result opened afterwards is not replaced.
@@ -3202,6 +3224,11 @@ class MainWindow(
         self._file_list.itemDoubleClicked.connect(self._on_file_double_clicked)
         self._file_list.dragStarted.connect(self._on_file_list_drag_started)
         self._file_list.selectionSetChanged.connect(self._selection_preview_timer.start)
+        self._file_list.selectionSetChanged.connect(self._selected_inputs_timer.start)
+        self._file_list.currentItemChanged.connect(
+            lambda *_: self._selected_inputs_timer.start()
+        )
+        _set_selected_inputs_provider(self._selected_files)
         self._file_list.open_in_preview_requested.connect(self._open_files_in_preview)
         self._file_list.open_in_preview_tab_requested.connect(self._open_files_in_preview_tabs)
         self._file_list.open_in_text_editor_requested.connect(self._open_selected_in_text_editor)
@@ -3218,6 +3245,9 @@ class MainWindow(
         )
         self._file_list.extract_hit_subjects_requested.connect(
             self._extract_sequences_from_hit_table
+        )
+        self._file_list.extract_annotation_sequences_requested.connect(
+            self._extract_sequences_from_annotation
         )
         self._file_list.group_sequences_requested.connect(self._group_sequences)
         self._file_list.new_folder_with_files_requested.connect(
@@ -5351,49 +5381,209 @@ class MainWindow(
             self._extract_thread = None
 
     def _extract_sequences_from_hit_table(self, blast_txt: object = None) -> None:
-        """Right-click a *_b.txt: extract the genome sequences it hit.
+        """Sequence > Extract Subject Sequences from BLAST Hit Table.
 
-        Reads the ``sseqid`` column itself, so no ID list has to be made by
-        hand. The subject FASTA is the genome the BLAST ran against -- taken
-        from the ``*.lnk.fa`` reference link written beside the results, then
-        the project genome, and only then asked for.
+        Reads the subject names from BLAST output in any common format
+        (tabular -outfmt 6/7/10 in any column order, text reports 0-4, XML,
+        JSON, SAM; see backends/blast_hit_subjects.py), so no ID list has to
+        be made by hand. The subject FASTA is the genome the BLAST ran
+        against -- taken from the ``*.lnk.fa`` reference link written beside
+        the results, then the project genome, and only then asked for.
         """
-        from repeatviewer.backends.sequence_compose import (
-            SequenceComposeError,
-            read_id_file,
-        )
-
+        title = "Extract Subject Sequences"
         if isinstance(blast_txt, (str, Path)):
             table = Path(blast_txt).expanduser().resolve()
         else:
-            selected = [p for p in self._selected_files() if is_blast_table_file(p)]
-            if len(selected) != 1:
-                QMessageBox.information(
-                    self,
-                    "Extract subject sequences",
-                    "Select one BLAST hit table (*_b.txt).",
-                )
+            selected = [
+                p for p in self._selected_files()
+                if p.is_file() and (is_blast_table_file(p) or looks_like_blast_output(p))
+            ]
+            if len(selected) > 1:
+                QMessageBox.information(self, title, "Select one BLAST hit table.")
                 return
-            table = selected[0].resolve()
+            if selected:
+                table = selected[0].resolve()
+            else:
+                patterns = " ".join(f"*{s}" for s in BLAST_OUTPUT_SUFFIXES)
+                start = str(self._current_folder or Path.home())
+                path, _ = QFileDialog.getOpenFileName(
+                    self,
+                    "Choose a BLAST hit table",
+                    start,
+                    f"BLAST output ({patterns} *.gz);;All files (*)",
+                )
+                if not path:
+                    return
+                table = Path(path).expanduser().resolve()
 
         try:
-            parsed = read_id_file(table, column=_BLAST_SUBJECT_COLUMN)
-        except SequenceComposeError as exc:
-            QMessageBox.warning(self, "Extract subject sequences", str(exc))
+            parsed = read_blast_subject_ids(table)
+        except BlastOutputError as exc:
+            QMessageBox.warning(self, title, str(exc))
             return
         if not parsed.ids:
             QMessageBox.information(
-                self,
-                "Extract subject sequences",
-                f"No subject names found in {table.name}.",
+                self, title, f"No subject hits found in {table.name}."
             )
             return
 
         subject = self._subject_fasta_for_hit_table(table)
         if subject is None:
             return
+        if parsed.ordinals:
+            try:
+                parsed = resolve_ordinal_ids(parsed, subject)
+            except OSError as exc:
+                QMessageBox.warning(self, title, str(exc))
+                return
         self._extract_sequences_from_list(
             subject, initial_ids="\n".join(parsed.ids), initial_column=1
+        )
+
+    def _extract_sequences_from_annotation(self, annotation: object = None) -> None:
+        """Sequence > Extract Sequences from Annotation: GFF3/GTF/BED -> FASTA.
+
+        The genome opens on the Manage Database reference genome every time;
+        another genome picked in the dialog is used for that run only.
+        """
+        from repeatviewer.backends.annotation_extract import is_extractable_annotation
+
+        if isinstance(annotation, (str, Path)):
+            inputs = [Path(annotation).expanduser().resolve()]
+        else:
+            inputs = [
+                p for p in self._selected_files()
+                if p.is_file() and is_extractable_annotation(p)
+            ]
+        self._open_annotation_extract_dialog(inputs=inputs or None)
+
+    def _sync_annotation_extract_dialog_from_files(
+        self, clicked_path: Path | None = None
+    ) -> None:
+        dialog = self._annotation_extract_dialog
+        if dialog is None or not dialog.isVisible() or clicked_path is None:
+            return
+        if not dialog.apply_path_from_panel(clicked_path):
+            dialog.set_panel_files(self._selected_files())
+
+    def _open_annotation_extract_dialog(self, inputs: list[Path] | None = None) -> None:
+        """BLAST-style Extract window: GFF3/GTF/BED features -> FASTA (own code)."""
+        from repeatviewer.views.annotation_extract_dialog import (
+            AnnotationExtractDialog,
+            managed_genome_choices,
+        )
+        from repeatviewer.views.dialog_polish import prepare_params_dialog_for_show
+
+        dialog = self._annotation_extract_dialog
+        if dialog is not None and dialog.isVisible():
+            self._dismiss_open_tool_dialogs(keep=dialog)
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        self._dismiss_open_tool_dialogs()
+        # The genome opens on the Manage Database reference genome every time.
+        genomes, reference = managed_genome_choices(self)
+        dialog = AnnotationExtractDialog(
+            initial=self._annotation_extract_settings,
+            genomes=genomes,
+            reference=reference,
+            inputs=inputs,
+            panel_files=self._selected_files(),
+            parent=self,
+        )
+        self._configure_app_floating_dialog(dialog)
+        self._annotation_extract_dialog = dialog
+        dialog.finished.connect(self._on_annotation_extract_dialog_finished)
+        prepare_params_dialog_for_show(dialog)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_annotation_extract_dialog_finished(self, result: int) -> None:
+        from repeatviewer.views.annotation_extract_dialog import (
+            TITLE,
+            AnnotationExtractWorker,
+            planned_outputs,
+            save_annotation_extract_settings,
+        )
+        from repeatviewer.widgets.file_conflict import confirm_existing_file_path
+
+        dialog = self._annotation_extract_dialog
+        self._annotation_extract_dialog = None
+        QTimer.singleShot(0, self._repair_browser_chrome)
+        if dialog is None or result != int(QDialog.DialogCode.Accepted):
+            return
+        settings = dialog.settings()
+        self._annotation_extract_settings = settings
+        save_annotation_extract_settings(settings)
+        if not dialog.should_run():
+            self._set_status_message("Extract settings saved", 4000)
+            return
+        files = dialog.run_files(panel_files=self._selected_files())
+        genome = dialog.genome_path()
+        if not files or genome is None:
+            QMessageBox.information(
+                self, TITLE,
+                "Select one or more GFF3, GTF or BED files and a genome FASTA.",
+            )
+            return
+        jobs = []
+        for annotation, proposed in planned_outputs(files, settings, dialog):
+            output = confirm_existing_file_path(
+                self, proposed, title=TITLE,
+                informative="Overwrite the existing file, or save under a different name?",
+            )
+            if output is None:
+                return
+            jobs.append((annotation, output))
+        worker = AnnotationExtractWorker(
+            jobs, settings, genome, cancel=self._job_cancel,
+            cancelled_message=CANCELLED_MESSAGE,
+        )
+        self._attach_process_monitor(
+            worker,
+            title=TITLE,
+            enabled=bool(settings.show_process_window),
+            tool_key="annotation_extract",
+            close_when_finished=bool(settings.close_process_window_when_finished),
+        )
+        self._start_background_job(
+            worker,
+            job_title=TITLE,
+            total_steps=100,
+            source_files=files,
+            on_finished=self._on_annotation_extract_finished,
+            on_failed=self._on_annotation_extract_failed,
+        )
+
+    @Slot(object)
+    def _on_annotation_extract_finished(self, result) -> None:
+        created = [Path(p) for p in result.get("files", []) if Path(p).is_file()]
+        if self._current_folder:
+            self._populate_file_list(
+                self._current_folder,
+                new_outputs=created,
+                source_files=getattr(self, "_last_job_source_files", []),
+                open_preview=False,
+            )
+        if created:
+            self._auto_open_outputs(created[:1])
+        shown = created[0].name if created else "Extract"
+        self._set_status_message(
+            f"Extracted sequences — {shown}", 12000, override_file_link=True
+        )
+        notes = [str(n) for n in result.get("notes", []) if str(n).strip()]
+        if notes:
+            QMessageBox.information(
+                self, "Extract Sequences from Annotation", "\n\n".join(notes[:8])
+            )
+
+    @Slot(str)
+    def _on_annotation_extract_failed(self, error: str) -> None:
+        if error.strip() == CANCELLED_MESSAGE:
+            return
+        QMessageBox.warning(
+            self, "Extract Sequences from Annotation", error.strip() or "Unknown error."
         )
 
     def _subject_fasta_for_hit_table(self, table: Path) -> Path | None:
@@ -5634,6 +5824,9 @@ class MainWindow(
             files=files,
             parent=self,
         )
+        if files:
+            # Run uses the files selected when this window opened; show those.
+            _set_fixed_selected_inputs(dialog, files)
 
         def _accepted(d) -> None:
             self._tree_options = d.options()
@@ -5798,6 +5991,9 @@ class MainWindow(
             project=self._project,
             parent=self,
         )
+        if files:
+            # Run uses the files selected when this window opened; show those.
+            _set_fixed_selected_inputs(dialog, files)
 
         def _accepted(d) -> None:
             self._map_options = d.options()
@@ -6581,8 +6777,12 @@ class MainWindow(
         seq_menu.addAction("Combine Sequences to One File", self._group_sequences)
         seq_menu.addAction("Extract Sequences from File", self._extract_sequences_from_list)
         seq_menu.addAction(
-            "Extract subject sequences from hit table",
+            "Extract Subject Sequences from BLAST Hit Table…",
             self._extract_sequences_from_hit_table,
+        )
+        seq_menu.addAction(
+            "Extract Sequences from Annotation (GFF/GTF/BED)…",
+            self._extract_sequences_from_annotation,
         )
         seq_menu.addSeparator()
         seq_menu.addAction(
@@ -11209,6 +11409,7 @@ class MainWindow(
             "_blast_params_dialog",
             "_hmmer_params_dialog",
             "_samtools_params_dialog",
+            "_annotation_extract_dialog",
         ):
             dialog = getattr(self, attr, None)
             if dialog is None or dialog is keep:
@@ -11240,6 +11441,7 @@ class MainWindow(
             "_blast_params_dialog",
             "_hmmer_params_dialog",
             "_samtools_params_dialog",
+            "_annotation_extract_dialog",
             "_find_dialog",
             "_manage_references_dialog",
             "_define_database_dialog",
@@ -11636,6 +11838,7 @@ class MainWindow(
             self._sync_blast_params_dialog_from_files(panel_path)
             self._sync_hmmer_params_dialog_from_files(panel_path)
             self._sync_samtools_params_dialog_from_files(panel_path)
+            self._sync_annotation_extract_dialog_from_files(panel_path)
             self._sync_tree_trait_dialog_from_files(panel_path)
             self._sync_primer_check_dialog_from_files(panel_path)
             self._sync_primer_genome_from_files(panel_path)

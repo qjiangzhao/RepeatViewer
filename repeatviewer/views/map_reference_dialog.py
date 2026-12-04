@@ -87,6 +87,7 @@ from repeatviewer.views.tool_dialogs import (
 )
 from repeatviewer.widgets.combo_boxes import NoWheelComboBox as QComboBox
 from repeatviewer.widgets.help_button import HELP_BUTTON_SIZE, field_with_help
+from repeatviewer.widgets.selected_inputs_label import with_selected_inputs_labels
 from repeatviewer.widgets.path_browse import PathBrowseRow
 from repeatviewer.widgets.spin_boxes import NoWheelSpinBox as QSpinBox
 
@@ -245,6 +246,7 @@ def _is_fasta(path: Path) -> bool:
     return Path(name).suffix in _FASTA_SUFFIXES
 
 
+@with_selected_inputs_labels
 class MapReferenceDialog(QDialog):
     """Map selected sequences or reads to a reference (Align-style engine tabs)."""
 

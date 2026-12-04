@@ -55,6 +55,7 @@ from repeatviewer.widgets.spin_boxes import (  # noqa: E402
 )
 from repeatviewer.widgets.combo_boxes import NoWheelComboBox as QComboBox  # noqa: E402
 from repeatviewer.widgets.path_browse import PathBrowseRow  # noqa: E402
+from repeatviewer.widgets.selected_inputs_label import with_selected_inputs_labels  # noqa: E402
 from repeatviewer.widgets.help_button import (  # noqa: E402
     HELP_BUTTON_SIZE,
     field_with_help,
@@ -1432,6 +1433,7 @@ class WrapperManageDialog(QDialog):
 PluginManageDialog = WrapperManageDialog
 
 
+@with_selected_inputs_labels
 class AlignParamsDialog(QDialog):
     def __init__(
         self,
@@ -5701,6 +5703,7 @@ _HMMER_MAX_ORFS_HELP = (
 )
 
 
+@with_selected_inputs_labels
 class HmmerParamsDialog(QDialog):
     """HMMER parameters (BLAST-style Inputs / Settings / Advanced / Options)."""
 
@@ -7120,6 +7123,7 @@ _BLAST_TOP_LONGEST_HELP = (
     "Max sequence number is reached.<br><br>"
     "Default: <b>100</b>."
 )
+@with_selected_inputs_labels
 class BlastParamsDialog(QDialog):
     # Same default outer width as AlignParamsDialog.
     _DIALOG_WIDTH = TOOL_PARAMS_DIALOG_WIDTH
@@ -8983,6 +8987,7 @@ _FLEXIDOT_LENGTH_SCALING_HELP = (
 )
 
 
+@with_selected_inputs_labels
 class FlexidotParamsDialog(QDialog):
     """Dotplot parameters: Built-in (self PAF) + Flexidot, BLAST-style tabs.
 
@@ -10148,6 +10153,7 @@ class _CheckboxFlowWidget(QWidget):
         self.updateGeometry()
 
 
+@with_selected_inputs_labels
 class TeAnnotationDialog(QDialog):
     """Batch TE annotation: Parameters select modules; Advanced holds settings/colors."""
 
@@ -11311,6 +11317,7 @@ _TEAID_PROCESS_HELP = (
 )
 
 
+@with_selected_inputs_labels
 class TeaAidParamsDialog(QDialog):
     """TE-Aid parameters (BLAST-style Inputs / Settings / Advanced / Options).
 
@@ -12120,6 +12127,7 @@ class TeaAidParamsDialog(QDialog):
         )
 
 
+@with_selected_inputs_labels
 class MsaCleanParamsDialog(QDialog):
     """MSA clean parameters (BLAST-style strategy tabs).
 
@@ -15163,6 +15171,7 @@ _MSA_PLOT_DISTANCE_HELP = (
 )
 
 
+@with_selected_inputs_labels
 class MsaPlotDialog(QDialog):
     """MSA overview plot (Align-style Inputs / Settings / Advanced colors)."""
 

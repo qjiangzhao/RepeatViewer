@@ -59,6 +59,7 @@ from repeatviewer.views.tool_dialogs import (
 )
 from repeatviewer.widgets.combo_boxes import NoWheelComboBox as QComboBox
 from repeatviewer.widgets.help_button import field_with_help
+from repeatviewer.widgets.selected_inputs_label import with_selected_inputs_labels
 from repeatviewer.widgets.spin_boxes import NoWheelSpinBox as QSpinBox
 
 _ALIGNMENT_FILTER = (
@@ -112,6 +113,7 @@ _INDEX_AFTER_HELP = (
 )
 
 
+@with_selected_inputs_labels
 class SamtoolsParamsDialog(QDialog):
     """Tools → samtools: Sort / Index / Convert (+ Options)."""
 
