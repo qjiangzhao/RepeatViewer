@@ -3173,7 +3173,7 @@ class MainWindow(
         self._folder_tree.folder_clicked.connect(self._on_folder_clicked_for_path_fill)
         self._folder_tree.files_dropped_to_folder.connect(self._copy_files_to_folder)
         self._folder_tree.folder_dropped.connect(
-            lambda folder: self._add_root_folder(folder, unhide=True, warn_spaces=True),
+            self._add_folder_from_user,
         )
 
         self._file_list = FileListTableWidget()
@@ -9050,7 +9050,48 @@ class MainWindow(
             start = str(self._current_folder)
         picked = QFileDialog.getExistingDirectory(self, "Select folder", start)
         if picked:
-            self._add_root_folder(Path(picked), unhide=True, warn_spaces=True)
+            self._add_folder_from_user(Path(picked))
+
+    def _add_folder_from_user(self, folder: Path) -> None:
+        """Add Folder… / drop on the panel: say so when the folder is already shown.
+
+        Same top-level folder → select it. Subfolder of a listed folder → offer to
+        reveal it there. Parent of listed folders → offer to fold them into it.
+        """
+        from repeatviewer.views.folder_overlap import (
+            ask_contains_existing,
+            ask_inside_existing,
+            find_folder_overlap,
+            tell_already_listed,
+        )
+
+        try:
+            folder = Path(folder).expanduser().resolve()
+        except OSError:
+            return
+        if not folder.is_dir():
+            return
+        overlap = find_folder_overlap(folder, self._collect_root_folders())
+        if overlap.exact:
+            self._navigate_to_folder(folder, open_preview=False)
+            tell_already_listed(self, folder)
+            return
+        if overlap.inside is not None:
+            choice = ask_inside_existing(self, folder, overlap.inside)
+            if choice == "cancel":
+                return
+            if choice == "show":
+                self._navigate_to_folder(folder, open_preview=False)
+                self._persist_workspace()
+                return
+        elif overlap.children:
+            choice = ask_contains_existing(self, folder, overlap.children)
+            if choice == "cancel":
+                return
+            if choice == "replace":
+                for child in overlap.children:
+                    self._remove_folder_from_tree(child)
+        self._add_root_folder(folder, unhide=True, warn_spaces=True)
 
     def _add_root_folder(
         self,
