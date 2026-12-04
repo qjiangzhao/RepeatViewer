@@ -599,6 +599,12 @@ from repeatviewer.job_options import (
     TsdSearchOptions,
 )
 from repeatviewer.views.samtools_dialog import SamtoolsParamsDialog
+from repeatviewer.keyboard_shortcuts import (
+    DELETE_FILES_KEY,
+    SHOW_SHORTCUTS_KEY,
+    KeyboardShortcutsDialog,
+    show_shortcut,
+)
 from repeatviewer.views.tool_dialogs import (
     AlignParamsDialog,
     BlastParamsDialog,
@@ -2386,7 +2392,9 @@ class FolderTreeWidget(QTreeWidget):
         folders = [folder for folder, _item in folder_items]
         menu = QMenu(self)
 
-        menu.addAction("Add Folder…", self.add_folder_requested.emit)
+        show_shortcut(
+            menu.addAction("Add Folder…", self.add_folder_requested.emit), "Ctrl+Shift+O"
+        )
         if len(folders) == 1:
             suggested = folders[0]
         else:
@@ -2396,16 +2404,24 @@ class FolderTreeWidget(QTreeWidget):
         if len(folders) <= 1:
             # The dialog picks the destination, so this is offered even with nothing
             # selected — it falls back to the workspace roots.
-            menu.addAction(
-                "Create Folder…",
-                lambda f=suggested: self.create_folder_requested.emit(f),
+            show_shortcut(
+                menu.addAction(
+                    "Create Folder…",
+                    lambda f=suggested: self.create_folder_requested.emit(f),
+                ),
+                "Ctrl+Shift+N",
             )
 
         if folders:
             menu.addSeparator()
             if len(folders) == 1:
                 folder = folders[0]
-                menu.addAction("Rename folder", lambda: self.rename_folder_requested.emit(folder))
+                show_shortcut(
+                    menu.addAction(
+                        "Rename folder", lambda: self.rename_folder_requested.emit(folder)
+                    ),
+                    Qt.Key.Key_F2,
+                )
                 menu.addAction(
                     "Copy Path",
                     lambda fs=list(folders): self._copy_folder_paths_to_clipboard(fs),
@@ -2434,9 +2450,12 @@ class FolderTreeWidget(QTreeWidget):
                     move_down.setEnabled(0 <= idx < self.topLevelItemCount() - 1)
                 window = self.window()
                 if hasattr(window, "_clipboard_can_paste") and window._clipboard_can_paste():
-                    menu.addAction(
-                        "Paste",
-                        lambda f=folder: self.paste_to_folder_requested.emit(f),
+                    show_shortcut(
+                        menu.addAction(
+                            "Paste",
+                            lambda f=folder: self.paste_to_folder_requested.emit(f),
+                        ),
+                        QKeySequence.StandardKey.Paste,
                     )
             else:
                 menu.addAction(
@@ -6655,6 +6674,12 @@ class MainWindow(
         help_menu.addAction(f"{APP_DISPLAY_NAME} Manual (PDF)", self._open_user_manual_pdf)
         help_menu.addAction("&Primers and Probes Manual", self._open_primers_manual)
         help_menu.addSeparator()
+        shortcuts_action = help_menu.addAction(
+            "&Keyboard Shortcuts", self._show_keyboard_shortcuts
+        )
+        shortcuts_action.setShortcut(QKeySequence(SHOW_SHORTCUTS_KEY))
+        shortcuts_action.setStatusTip("List every keyboard shortcut in the app")
+        help_menu.addSeparator()
         help_menu.addAction(f"&About {APP_DISPLAY_NAME}", self._show_about)
         self._connect_menu_operation_logging()
         self._rebuild_top_toolbar()
@@ -6733,9 +6758,11 @@ class MainWindow(
             self._edit_paste_reverse_complement,
             "Ctrl+Shift+V",
         )
-        # No key on purpose: Del/Backspace keep their panel-scoped shortcuts
-        # (file panel, Annotation view), so the destructive key is not rerouted.
-        add("delete", "Delete", self._edit_delete)
+        # ⌘⌫ (Ctrl+Backspace) deletes the selected files. Plain Del/Backspace
+        # keep their panel-scoped shortcuts (file panel, Annotation view), so
+        # they are not put here; anywhere but the file panel the key is passed
+        # on to the focused widget (text boxes delete to line start as usual).
+        add("delete", "Delete", self._edit_delete, DELETE_FILES_KEY)
         add("select_all", "Select All", self._edit_select_all, std.SelectAll)
         menu.addSeparator()
         add("rename", "Rename…", self._edit_rename, Qt.Key.Key_F2)
@@ -6971,9 +6998,12 @@ class MainWindow(
             self._edit_forward_key("paste", QKeySequence.StandardKey.Paste)
 
     def _edit_delete(self) -> None:
-        # Menu only: deletes files only when the file panel has focus.
+        # Deletes files only when the file panel has focus (same confirmation
+        # as right-click > Delete); elsewhere the key goes to the focused widget.
         if self._edit_focus()[0] == "files":
             self._delete_selected_shortcut()
+        else:
+            self._edit_forward_key("delete", DELETE_FILES_KEY)
 
     def _edit_select_all(self) -> None:
         # Every widget already knows its own Select All (the file panel selects
@@ -18806,6 +18836,15 @@ class MainWindow(
         elif self._project.genome_file:
             parts.append(self._project.genome_file.name)
         self._set_status_message(" · ".join(parts))
+
+    def _show_keyboard_shortcuts(self) -> None:
+        dialog = getattr(self, "_keyboard_shortcuts_dialog", None)
+        if dialog is None:
+            dialog = KeyboardShortcutsDialog(self)
+            self._keyboard_shortcuts_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _show_about(self) -> None:
         from repeatviewer.widgets.app_icon import app_icon

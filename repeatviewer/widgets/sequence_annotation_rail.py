@@ -5,7 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSettings, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette, QPen
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QKeySequence,
+    QPainter,
+    QPalette,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -291,6 +300,36 @@ class TranslationSettingsDialog(QDialog):
 
     def genetic_code_id(self) -> int:
         return normalize_genetic_code_id(self.genetic_code.currentData() or 1)
+
+
+def _rail_tab_keys() -> tuple[tuple[str, str, str], str]:
+    """(Display, Annotation, Find keys), flip key.
+
+    Read from keyboard_shortcuts when it has them; fall back to the same
+    values so the preview never fails to open if that file changes.
+    """
+    try:
+        from repeatviewer.keyboard_shortcuts import RAIL_FLIP_TAB_KEY, RAIL_TAB_KEYS
+
+        return tuple(RAIL_TAB_KEYS), str(RAIL_FLIP_TAB_KEY)  # type: ignore[return-value]
+    except ImportError:
+        import platform
+
+        flip = "Meta+Tab" if platform.system() == "Darwin" else "Ctrl+Tab"
+        return ("Ctrl+1", "Ctrl+2", "Ctrl+3"), flip
+
+
+def _tab_key_hint(index: int) -> str:
+    """'Shortcut: ⌘1' style hint for rail tab tooltips."""
+    tab_keys, flip_key = _rail_tab_keys()
+
+    def _native(spec: str) -> str:
+        return QKeySequence(spec).toString(QKeySequence.SequenceFormat.NativeText)
+
+    text = f"Shortcut: {_native(tab_keys[index])}"
+    if index in (0, 1):
+        text += f" ({_native(flip_key)} switches Display ↔ Annotation)"
+    return text
 
 
 def _section_label(text: str, parent: QWidget | None = None) -> QLabel:
@@ -880,9 +919,12 @@ class SequenceAnnotationRail(QWidget):
         self._tab_group.setExclusive(False)
         self._tab_buttons: list[_RotatedTabButton] = []
         self._tab_tips = (
-            "Display — tracks, colors, and sizes (click again to hide)",
-            "Annotations — detect, edit, and transfer features (click again to hide)",
-            "Find — motif search in the active sequence (click again to hide)",
+            "Display — tracks, colors, and sizes (click again to hide). "
+            + _tab_key_hint(0),
+            "Annotations — detect, edit, and transfer features (click again to hide). "
+            + _tab_key_hint(1),
+            "Find — motif search in the active sequence (click again to hide). "
+            + _tab_key_hint(2),
             "Others — extra options (click again to hide)",
             "Primers: primers on this sequence and PCR (click again to hide)",
         )
@@ -910,6 +952,7 @@ class SequenceAnnotationRail(QWidget):
         root.addWidget(self._divider, 0)
         root.addWidget(self._tab_strip, 0)
         self._restore_rail_ui_state()
+        self._install_tab_shortcuts()
 
     def _expanded_rail_width(self) -> int:
         strip = getattr(self, "_tab_strip", None)
@@ -1812,6 +1855,11 @@ class SequenceAnnotationRail(QWidget):
         self.annotation_job_status = QLabel("", page)
         self.annotation_job_status.hide()
 
+        # Copy of Display → Displayed annotations, so types can be shown or
+        # hidden right after a run without switching tabs. Each tick drives the
+        # matching Display tick (the one source of truth).
+        self._build_annotation_kinds_mirror(page, layout)
+
         # Boundary prediction (MSA only): TEtrimmer column clean + boundaries.
         self.boundary_section = _CollapsibleSection(
             "Boundary prediction", page, expanded=False
@@ -2434,6 +2482,7 @@ class SequenceAnnotationRail(QWidget):
             self._annotation_kinds_all_updating = False
         self._sync_annotation_kinds_all_check()
         self._sync_show_annotation_track_from_kinds()
+        self._rebuild_annotation_kinds_mirror()
         self._schedule_annotation_kinds_overflow_sync()
 
     def _schedule_annotation_kinds_overflow_sync(self) -> None:
@@ -2441,14 +2490,16 @@ class SequenceAnnotationRail(QWidget):
         QTimer.singleShot(0, self._sync_annotation_kinds_overflow)
 
     def eventFilter(self, watched: QWidget, event: QEvent) -> bool:  # noqa: N802
-        if (
-            watched is getattr(self, "_annotation_kinds_flow_host", None)
-            and event.type() == QEvent.Type.Resize
+        if event.type() == QEvent.Type.Resize and watched in (
+            getattr(self, "_annotation_kinds_flow_host", None),
+            getattr(self, "_annotation_kinds_mirror_flow_host", None),
         ):
             self._schedule_annotation_kinds_overflow_sync()
         return super().eventFilter(watched, event)
 
-    def _annotation_kinds_cut_index(self, width: int) -> int:
+    def _annotation_kinds_cut_index(
+        self, width: int, checks: list[QCheckBox] | None = None
+    ) -> int:
         """First type-chip index that does not fit in the max flow height."""
         max_h = _ANNOTATION_KINDS_FLOW_MAX_HEIGHT
         space = 6
@@ -2456,7 +2507,9 @@ class SequenceAnnotationRail(QWidget):
         y = 0
         line_height = 0
         avail = max(40, int(width))
-        for index, check in enumerate(self.annotation_kind_checks.values()):
+        if checks is None:
+            checks = list(self.annotation_kind_checks.values())
+        for index, check in enumerate(checks):
             hint = check.sizeHint()
             next_x = x + hint.width() + space
             if line_height and next_x - space > avail:
@@ -2469,7 +2522,7 @@ class SequenceAnnotationRail(QWidget):
                 return index
             x = next_x
             line_height = max(line_height, hint.height())
-        return len(self.annotation_kind_checks)
+        return len(checks)
 
     def _sync_annotation_kinds_overflow(self) -> None:
         """Hide chips past the max height; expose them via the More menu."""
@@ -2499,12 +2552,22 @@ class SequenceAnnotationRail(QWidget):
             more_btn.show()
         else:
             more_btn.hide()
+        self._sync_annotation_kinds_mirror_overflow()
 
-    def _on_annotation_kinds_more_clicked(self) -> None:
-        overflow = list(getattr(self, "_annotation_kinds_overflow_keys", []) or [])
+    def _on_annotation_kinds_more_clicked(
+        self,
+        _checked: bool = False,
+        *,
+        anchor_button: QPushButton | None = None,
+        keys: list[str] | None = None,
+    ) -> None:
+        if keys is None:
+            keys = getattr(self, "_annotation_kinds_overflow_keys", [])
+        overflow = list(keys or [])
         if not overflow:
             return
-        menu = QMenu(self._annotation_kinds_more_btn)
+        button = anchor_button or self._annotation_kinds_more_btn
+        menu = QMenu(button)
         # Real checkboxes so several types can be ticked/unticked without closing.
         # Shift+click applies the clicked row's new state across the range from the
         # last clicked row (standard list range multi-select).
@@ -2546,11 +2609,136 @@ class SequenceAnnotationRail(QWidget):
             action = QWidgetAction(menu)
             action.setDefaultWidget(row)
             menu.addAction(action)
-        menu.exec(
-            self._annotation_kinds_more_btn.mapToGlobal(
-                QPoint(0, self._annotation_kinds_more_btn.height())
+        menu.exec(button.mapToGlobal(QPoint(0, button.height())))
+
+    # -- Displayed annotations, mirrored on the Annotation tab -----------------
+
+    def _build_annotation_kinds_mirror(
+        self, page: QWidget, layout: QVBoxLayout
+    ) -> None:
+        mirror = QWidget(page)
+        mirror.setMinimumWidth(0)
+        outer = QVBoxLayout(mirror)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+        label = QLabel("Displayed annotations", mirror)
+        label.setToolTip(
+            "Show or hide annotation types on the map. Same ticks as "
+            "Display → Displayed annotations; changing one changes the other."
+        )
+        outer.addWidget(label)
+        self.annotation_kinds_mirror_all_check = QCheckBox("All", mirror)
+        self.annotation_kinds_mirror_all_check.setToolTip(
+            "Select or clear all annotation types"
+        )
+        self.annotation_kinds_mirror_all_check.setChecked(
+            self.annotation_kinds_all_check.isChecked()
+        )
+        self.annotation_kinds_mirror_all_check.toggled.connect(
+            self.annotation_kinds_all_check.setChecked
+        )
+        self.annotation_kinds_all_check.toggled.connect(
+            self.annotation_kinds_mirror_all_check.setChecked
+        )
+        outer.addWidget(
+            self.annotation_kinds_mirror_all_check, 0, Qt.AlignmentFlag.AlignLeft
+        )
+        self._annotation_kinds_mirror_flow_host = QWidget(mirror)
+        self._annotation_kinds_mirror_flow_host.setMinimumWidth(0)
+        self._annotation_kinds_mirror_flow_host.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
+        )
+        self._annotation_kinds_mirror_flow_host.setMaximumHeight(
+            _ANNOTATION_KINDS_FLOW_MAX_HEIGHT
+        )
+        self._annotation_kinds_mirror_flow = _FlowLayout(
+            self._annotation_kinds_mirror_flow_host, spacing=6
+        )
+        self._annotation_kinds_mirror_flow_host.setLayout(
+            self._annotation_kinds_mirror_flow
+        )
+        self._annotation_kinds_mirror_flow_host.installEventFilter(self)
+        outer.addWidget(self._annotation_kinds_mirror_flow_host)
+        self._annotation_kinds_mirror_more_btn = QPushButton("More", mirror)
+        self._annotation_kinds_mirror_more_btn.setToolTip(
+            "Show annotation types that did not fit above."
+        )
+        self._annotation_kinds_mirror_more_btn.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
+        self._annotation_kinds_mirror_more_btn.clicked.connect(
+            lambda _checked=False: self._on_annotation_kinds_more_clicked(
+                anchor_button=self._annotation_kinds_mirror_more_btn,
+                keys=getattr(self, "_annotation_kinds_mirror_overflow_keys", []),
             )
         )
+        self._annotation_kinds_mirror_more_btn.hide()
+        outer.addWidget(
+            self._annotation_kinds_mirror_more_btn, 0, Qt.AlignmentFlag.AlignLeft
+        )
+        outer.addWidget(_h_divider(mirror))
+        self.annotation_kind_mirror_checks: dict[str, QCheckBox] = {}
+        self._annotation_kinds_mirror = mirror
+        layout.addWidget(mirror)
+        self._rebuild_annotation_kinds_mirror()
+        self._sync_displayed_annotations_section_visible()
+
+    def _rebuild_annotation_kinds_mirror(self) -> None:
+        """Recreate the Annotation-tab copies of the Display type ticks."""
+        flow = getattr(self, "_annotation_kinds_mirror_flow", None)
+        host = getattr(self, "_annotation_kinds_mirror_flow_host", None)
+        if flow is None or host is None:
+            return
+        while flow.count():
+            item = flow.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self.annotation_kind_mirror_checks = {}
+        for key, source in self.annotation_kind_checks.items():
+            check = QCheckBox(source.text(), host)
+            check.setMinimumWidth(0)
+            check.setChecked(source.isChecked())
+            check.setStyleSheet(source.styleSheet())
+            check.setToolTip(source.toolTip())
+            # Each side follows the other; setChecked with the same value
+            # emits nothing, so the pair cannot loop.
+            check.toggled.connect(source.setChecked)
+            source.toggled.connect(check.setChecked)
+            flow.addWidget(check)
+            self.annotation_kind_mirror_checks[key] = check
+        mirror_all = getattr(self, "annotation_kinds_mirror_all_check", None)
+        if mirror_all is not None:
+            mirror_all.setChecked(self.annotation_kinds_all_check.isChecked())
+
+    def _sync_annotation_kinds_mirror_overflow(self) -> None:
+        more_btn = getattr(self, "_annotation_kinds_mirror_more_btn", None)
+        host = getattr(self, "_annotation_kinds_mirror_flow_host", None)
+        checks = list(getattr(self, "annotation_kind_mirror_checks", {}).values())
+        if more_btn is None or host is None:
+            return
+        if not checks:
+            self._annotation_kinds_mirror_overflow_keys = []
+            more_btn.hide()
+            return
+        for check in checks:
+            check.setVisible(True)
+        width = host.width()
+        if width <= 1:
+            width = max(40, int(self._module_width) - 24)
+        cut = self._annotation_kinds_cut_index(width, checks)
+        for index, check in enumerate(checks):
+            check.setVisible(index < cut)
+        overflow = len(checks) - cut
+        self._annotation_kinds_mirror_overflow_keys = list(
+            self.annotation_kind_mirror_checks.keys()
+        )[cut:]
+        if overflow:
+            more_btn.setText(f"More ({overflow})")
+            more_btn.show()
+        else:
+            more_btn.hide()
 
     def _sync_displayed_annotations_section_visible(self) -> None:
         """Show Displayed annotations only when at least one type is present."""
@@ -2561,6 +2749,9 @@ class SequenceAnnotationRail(QWidget):
         kinds_host = getattr(self, "_annotation_kinds_host", None)
         if kinds_host is not None:
             kinds_host.setVisible(has_kinds)
+        mirror = getattr(self, "_annotation_kinds_mirror", None)
+        if mirror is not None:
+            mirror.setVisible(has_kinds)
         if not has_kinds:
             more_btn = getattr(self, "_annotation_kinds_more_btn", None)
             if more_btn is not None:
@@ -3107,6 +3298,55 @@ class SequenceAnnotationRail(QWidget):
         else:
             self.delete_btn.setToolTip("Delete the selected feature.")
             self.restore_btn.setToolTip("Undo the last feature Delete.")
+
+    # -- Keyboard: ⌘1 Display, ⌘2 Annotation, ⌘3 Find, ⌃Tab flips 1 ↔ 2 ------
+
+    def _install_tab_shortcuts(self) -> None:
+        """Tab keys, active while focus is anywhere in this preview."""
+        RAIL_TAB_KEYS, RAIL_FLIP_TAB_KEY = _rail_tab_keys()  # noqa: N806
+
+        owner = self.parentWidget() or self
+        self._tab_shortcuts: list[QShortcut] = []
+        bindings = [
+            (key, (lambda i=index: self._open_tab_from_shortcut(i)))
+            for key, index in zip(
+                RAIL_TAB_KEYS,
+                (self.TAB_DISPLAY, self.TAB_ANNOTATIONS, self.TAB_FIND),
+            )
+        ]
+        bindings.append((RAIL_FLIP_TAB_KEY, self._flip_display_annotation_tab))
+        for key, slot in bindings:
+            shortcut = QShortcut(QKeySequence(key), owner)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(slot)
+            # Nested previews can both claim the key; still act once.
+            shortcut.activatedAmbiguously.connect(slot)
+            self._tab_shortcuts.append(shortcut)
+
+    def _tab_shortcuts_usable(self) -> bool:
+        return self.isVisible() and not self._tab_strip.isHidden()
+
+    def _open_tab_from_shortcut(self, index: int) -> None:
+        """Open ``index`` (never collapses, unlike clicking the open tab)."""
+        if not self._tab_shortcuts_usable():
+            return
+        changed = index != self._active_tab or self._panel_collapsed
+        self.set_current_tab(index)
+        if changed:
+            self.tabChanged.emit(index)
+        if index == self.TAB_FIND:
+            self.find_query.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            self.find_query.selectAll()
+
+    def _flip_display_annotation_tab(self) -> None:
+        if not self._tab_shortcuts_usable():
+            return
+        showing_display = (
+            not self._panel_collapsed and self._active_tab == self.TAB_DISPLAY
+        )
+        self._open_tab_from_shortcut(
+            self.TAB_ANNOTATIONS if showing_display else self.TAB_DISPLAY
+        )
 
     def is_panel_collapsed(self) -> bool:
         return bool(self._panel_collapsed)

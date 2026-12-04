@@ -2849,6 +2849,9 @@ class AnnotationTrackWidget(QWidget):
         menu = QMenu(self)
         menu.setObjectName("AnnotationFeatureMenu")
         delete_action = menu.addAction("Delete")
+        from repeatviewer.keyboard_shortcuts import panel_delete_key, show_shortcut
+
+        show_shortcut(delete_action, panel_delete_key())
         delete_action.triggered.connect(self.deleteRequested.emit)
         copy_action = menu.addAction("Copy sequence")
         copy_action.triggered.connect(self.copySequenceRequested.emit)
@@ -4765,7 +4768,11 @@ class SequenceMapCanvas(QWidget):
         menu.setToolTipsVisible(False)
 
         if feat_idx is not None:
-            menu.addAction("Delete").triggered.connect(
+            from repeatviewer.keyboard_shortcuts import panel_delete_key, show_shortcut
+
+            delete_action = menu.addAction("Delete")
+            show_shortcut(delete_action, panel_delete_key())
+            delete_action.triggered.connect(
                 lambda _checked=False: self.featureActionRequested.emit("delete")
             )
             menu.addAction("Copy sequence").triggered.connect(

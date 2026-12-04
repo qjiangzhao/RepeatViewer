@@ -75,7 +75,8 @@ from repeatviewer.backends.job_cancel import JobCancellation
 from repeatviewer.backends.msa_coordinates import (
     DEFAULT_MSA_DIVERGENCE_THRESHOLD,
     MSA_COLOR_ALL_BACKGROUNDS,
-    column_residue_frequencies,
+    ColumnFrequencyTable,
+    column_residue_frequencies_lazy,
     drop_features_overlapping_region,
     fill_rows_region,
     mask_rows_region,
@@ -1600,6 +1601,11 @@ class _BarsCanvas(QWidget):
         Zooming in samples columns not seen at Fit; computing them ahead of
         time keeps zoom steps to array lookups.
         """
+        # Overview fills are now computed per paint with NumPy for just the
+        # sampled columns (see ``_msa_fill_argb_cols``), so there is nothing
+        # to pre-warm. Pre-warming every row also kept ~5 bytes per cell
+        # (gigabytes for 1,000 x 470k MSAs) and the CPU busy for minutes.
+        return
         if not self._msa_mode or not self._msa_seqs:
             return
         if self._zooming:
@@ -2514,7 +2520,8 @@ class _BarsCanvas(QWidget):
             self._msa_col_freqs = []
             return
         try:
-            self._msa_col_freqs = column_residue_frequencies(self._msa_seqs)
+            # NumPy counts; per-column dicts are built only when read.
+            self._msa_col_freqs = column_residue_frequencies_lazy(self._msa_seqs)
         except ValueError:
             self._msa_col_freqs = [{} for _ in range(len(self._msa_seqs[0]))]
 
@@ -2726,6 +2733,181 @@ class _BarsCanvas(QWidget):
                 return pair[0]
             return _msa_plain_bar_color(self)
         return _msa_plain_bar_color(self)
+
+    def _msa_fill_luts(self) -> dict:
+        """Per-byte ARGB lookup tables mirroring ``_msa_overview_fill_color``."""
+        key = (
+            id(self._msa_qcolors),
+            id(self._msa_default_qcolors),
+            id(self._msa_black_qcolors),
+            _msa_plain_bar_color(self).rgba(),
+        )
+        cached = self.__dict__.get("_msa_fill_lut_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        plain = int(key[3])
+
+        def _bg(*pairs) -> int:
+            for pair in pairs:
+                if pair:
+                    return int(pair[0].rgba())
+            return plain
+
+        q = np.empty(256, dtype=np.uint32)
+        def_q = np.empty(256, dtype=np.uint32)
+        blk_q = np.empty(256, dtype=np.uint32)
+        nx = np.empty(256, dtype=np.uint32)
+        is_nx = np.zeros(256, dtype=bool)
+        upper = np.arange(256, dtype=np.uint8)
+        qc = self._msa_qcolors
+        dq = self._msa_default_qcolors
+        bq = self._msa_black_qcolors
+        for b in range(256):
+            ch = chr(b)
+            up = ch.upper() if b < 128 else ch
+            if b < 128:
+                upper[b] = ord(up)
+            q[b] = _bg(qc.get(ch))
+            def_q[b] = _bg(dq.get(ch) or qc.get(ch))
+            blk_q[b] = _bg(bq.get(ch) or qc.get(ch))
+            nx[b] = _bg(dq.get(up) or bq.get(up) or qc.get(ch))
+            is_nx[b] = up in {"N", "X"}
+        luts = {
+            "q": q,
+            "def_q": def_q,
+            "blk_q": blk_q,
+            "nx": nx,
+            "is_nx": is_nx,
+            "upper": upper,
+            "plain": np.uint32(plain),
+        }
+        self.__dict__["_msa_fill_lut_cache"] = (key, luts)
+        return luts
+
+    @staticmethod
+    def _msa_row_bytes_at(seq: str, cols: np.ndarray) -> np.ndarray | None:
+        """ASCII codes of ``seq`` at ``cols`` (``-`` past the end); ``None`` if not ASCII."""
+        try:
+            raw = np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+        except UnicodeEncodeError:
+            return None
+        n = raw.size
+        if n and cols.size and int(cols.max()) < n and int(cols.min()) >= 0:
+            return raw[cols]
+        out = np.full(cols.shape, ord("-"), dtype=np.uint8)
+        ok = (cols >= 0) & (cols < n)
+        out[ok] = raw[cols[ok]]
+        return out
+
+    def _msa_fill_argb_cols(
+        self, row: int, cols: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Overview fill ARGB (0 = no fill) and gap mask for ``row`` at ``cols``.
+
+        Vectorised equivalent of calling ``_msa_overview_fill_color`` per
+        column; falls back to that per-cell path for non-ASCII rows.
+        """
+        from repeatviewer.backends.msa_coordinates import (
+            MSA_COLOR_BG_WHEN_CONSERVED,
+            MSA_COLOR_DIFF_FROM_SELECTED,
+            MSA_COLOR_LETTERS_ONLY,
+            MSA_COLOR_NO_BG_WHEN_CONSERVED,
+        )
+
+        cols = np.asarray(cols, dtype=np.int64)
+        seq = self._msa_seqs[row] if 0 <= row < len(self._msa_seqs) else ""
+        c = self._msa_row_bytes_at(seq, cols)
+        freqs = self._msa_col_freqs
+        if c is None or (
+            len(freqs) and not isinstance(freqs, ColumnFrequencyTable)
+        ):
+            return self._msa_fill_argb_cols_slow(row, cols)
+        gap = (c == ord("-")) | (c == ord("."))
+        luts = self._msa_fill_luts()
+        plain = luts["plain"]
+        thr = normalize_msa_divergence_threshold(self._msa_divergence_threshold)
+
+        def _freq_at(sel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            """(frequency of the cell's letter, column has a freq entry)."""
+            sub = cols[sel]
+            in_range = (sub >= 0) & (sub < len(freqs))
+            f = np.zeros(sub.shape, dtype=np.float64)
+            if len(freqs) and in_range.any():
+                slots = freqs.slot_by_byte()[c[sel][in_range]]
+                f[in_range] = freqs.frequencies_at(slots, sub[in_range])
+            return f, in_range
+
+        out = np.zeros(cols.shape, dtype=np.uint32)
+        letters = ~gap
+        if self._msa_color_mode != MSA_COLOR_DIFF_FROM_SELECTED:
+            mode = normalize_msa_color_mode(self._msa_color_mode)
+            if mode == MSA_COLOR_LETTERS_ONLY:
+                out[letters] = plain
+            elif mode in (MSA_COLOR_NO_BG_WHEN_CONSERVED, MSA_COLOR_BG_WHEN_CONSERVED):
+                f, in_range = _freq_at(letters)
+                conserved = in_range & (f >= thr)
+                fill = ~conserved if mode == MSA_COLOR_NO_BG_WHEN_CONSERVED else conserved
+                cl = c[letters]
+                out[letters] = np.where(fill, luts["q"][cl], plain)
+            else:
+                out[letters] = luts["q"][c[letters]]
+            return out, gap
+
+        std = self._msa_standard_row()
+        is_ref = std is not None and int(row) == int(std)
+        if std is not None:
+            ref_seq = self._msa_seqs[std]
+            ref = self._msa_row_bytes_at(ref_seq, cols)
+            if ref is None:
+                return self._msa_fill_argb_cols_slow(row, cols)
+            ref_ok = (cols >= 0) & (cols < len(ref_seq))
+        else:
+            ref = np.full(cols.shape, ord("-"), dtype=np.uint8)
+            ref_ok = np.zeros(cols.shape, dtype=bool)
+        ref_gap = (ref == ord("-")) | (ref == ord("."))
+        # Gaps: accent fill where the reference has a residue.
+        if not is_ref:
+            gap_fill = gap & ref_ok & ~ref_gap
+            if gap_fill.any():
+                out[gap_fill] = np.uint32(_msa_gap_diff_color(self).rgba())
+        nx_cells = letters & luts["is_nx"][c]
+        out[nx_cells] = luts["nx"][c[nx_cells]]
+        rest = letters & ~nx_cells
+        if is_ref:
+            out[rest] = luts["blk_q"][c[rest]]
+            return out, gap
+        upper = luts["upper"]
+        differs = rest & ref_ok & (ref_gap | (upper[c] != upper[ref]))
+        out[rest & ~differs] = plain
+        if differs.any():
+            # Paint pair treats a missing column entry as frequency 0.0.
+            f, _in_range = _freq_at(differs)
+            conserved = f >= thr
+            cd = c[differs]
+            out[differs] = np.where(
+                conserved, luts["def_q"][cd], luts["blk_q"][cd]
+            )
+        return out, gap
+
+    def _msa_fill_argb_cols_slow(
+        self, row: int, cols: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Per-cell reference path for ``_msa_fill_argb_cols``."""
+        seq = self._msa_seqs[row] if 0 <= row < len(self._msa_seqs) else ""
+        seq_len = len(seq)
+        out = np.zeros(cols.shape, dtype=np.uint32)
+        gap = np.ones(cols.shape, dtype=bool)
+        memo: dict[int, tuple[int, bool]] = {}
+        for i, col in enumerate(cols.tolist()):
+            hit = memo.get(col)
+            if hit is None:
+                ch = seq[col] if 0 <= col < seq_len else "-"
+                color = self._msa_overview_fill_color(col, ch, row=row)
+                hit = (0 if color is None else int(color.rgba()), ch in "-.")
+                memo[col] = hit
+            out[i] = hit[0]
+            gap[i] = hit[1]
+        return out, gap
 
     def _msa_fill_cache_identity(self) -> tuple:
         """Everything ``_msa_overview_fill_color`` depends on except (row, col)."""
@@ -4681,7 +4863,6 @@ class _BarsCanvas(QWidget):
             return
         painter.setPen(Qt.PenStyle.NoPen)
         gap_line = QColor("#e0e0e0") if _is_dark(self) else QColor("#000000")
-        fill_key = self._msa_fill_cache_identity()
         bar_pad = float(self._bar_pad)
         inv_ppb = 1.0 / ppb
         width = px_right - px_left
@@ -4695,21 +4876,12 @@ class _BarsCanvas(QWidget):
         for index in self._rows_in_y_range(float(clip.top()), float(clip.bottom()) + 1.0):
             rid = self._record_ids[index]
             top = self._row_tops[index]
-            seq = self._msa_seqs[index] if index < len(self._msa_seqs) else ""
-            seq_len = len(seq)
-            argb, gap = self._msa_fill_row_cache(index, fill_key)
-            sampled = argb[cols]
-            missing = np.unique(cols[valid & (sampled == _FILL_UNSET)])
-            if missing.size:
-                for col in missing.tolist():
-                    ch = seq[col] if col < seq_len else "-"
-                    color = self._msa_overview_fill_color(col, ch, row=index)
-                    argb[col] = 0 if color is None else int(color.rgba())
-                sampled = argb[cols]
+            # Colours for just the sampled columns (NumPy, no per-cell Python).
+            sampled, gap_sampled = self._msa_fill_argb_cols(index, cols)
             fill_row = np.where(valid, sampled, 0).astype(np.uint32)
             # Unfilled gap columns: thin line through the residue band.
             gap_row = np.where(
-                valid & gap[cols] & (fill_row == 0), gap_argb, 0
+                valid & gap_sampled & (fill_row == 0), gap_argb, 0
             ).astype(np.uint32)
             y = float(top)
             y_mid = y + float(residue_h) * 0.5
@@ -4772,7 +4944,9 @@ class _BarsCanvas(QWidget):
         )
         # Overview: Column distance insets. Letter mode: square→wide fill.
         _bg_margin = max(0.0, float(self._column_distance) * 0.5)
-        fill_key = None if show_letters else self._msa_fill_cache_identity()
+        overview_cols = (
+            None if show_letters else np.arange(c0, max(c0, c1), dtype=np.int64)
+        )
         painter.setPen(Qt.PenStyle.NoPen)
         for index in self._rows_in_y_range(float(clip.top()), float(clip.bottom()) + 1.0):
             rid = self._record_ids[index]
@@ -4781,8 +4955,8 @@ class _BarsCanvas(QWidget):
             seq = self._msa_seqs[index] if index < len(self._msa_seqs) else ""
             row_argb = (
                 None
-                if fill_key is None
-                else self._msa_fill_row_cache(index, fill_key)[0]
+                if overview_cols is None
+                else self._msa_fill_argb_cols(index, overview_cols)[0]
             )
             y = top
             # Feature tracks change the painter font; restore the residue font
@@ -4809,7 +4983,7 @@ class _BarsCanvas(QWidget):
                     # Overview blocks: cached fill only (letters not drawn).
                     fill_bg = False
                     paint_pair = None
-                    fill_argb = self._cached_fill_argb(row_argb, j, ch, index)
+                    fill_argb = int(row_argb[j - c0])
                     overview_fill = (
                         QColor.fromRgba(fill_argb) if fill_argb else None
                     )
@@ -4819,9 +4993,7 @@ class _BarsCanvas(QWidget):
                     is_gap = ch in "-."
                     while run_end < c1:
                         nxt = seq[run_end] if run_end < len(seq) else "-"
-                        nxt_argb = self._cached_fill_argb(
-                            row_argb, run_end, nxt, index
-                        )
+                        nxt_argb = int(row_argb[run_end - c0])
                         if nxt_argb != fill_argb:
                             break
                         if not fill_argb and is_gap != (nxt in "-."):
@@ -11726,6 +11898,9 @@ class MultiSequenceOverviewPanel(QWidget):
 
         menu.addSeparator()
         delete = menu.addAction("Delete")
+        from repeatviewer.keyboard_shortcuts import panel_delete_key, show_shortcut
+
+        show_shortcut(delete, panel_delete_key())
         can_delete = bool(
             self._bars.selected_features()
             or (self.is_msa_mode() and region is not None)
