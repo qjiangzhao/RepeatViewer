@@ -139,8 +139,14 @@ those files and choose **Extract Sequences…**. The genome opens on the Manage
 Database reference genome (for RepeatViewer BLAST results, on the FASTA the
 search ran against); **Manage Database** under it adds or picks another one.
 
-Each sequence is named `chrom:start-end(strand)` with a 0-based start, the same
-as `bedtools getfasta -s`, so **MSA Extend** can extend it. Output matches
+Every sequence has the same fixed name: `chrom:start-end(strand) type name`,
+for example `>chr1:999-2500(+) gene AT1G01010`. The location has a 0-based
+start, the same as `bedtools getfasta -s`, so **MSA Extend** can extend every
+record and keeps the type and name. The name is the feature's ID (else Name,
+transcript_id or gene_id; BED: the name column; BLAST: the query). Joined
+transcripts give their outer span and `joined=N`; extending one returns the
+genomic region. Whole BLAST subjects are `contig:0-length(+) BLAST_subject`.
+A repeated location gets `_2`, `_3`. Output matches
 bedtools: minus-strand features are reverse-complemented, flanks stop at
 sequence ends like `bedtools slop`, joined pieces match `getfasta -split`.
 
@@ -148,8 +154,6 @@ sequence ends like `bedtools slop`, joined pieces match `getfasta -split`.
 |---------|---------|
 | Feature types | Gene, Transcript, Exon, CDS, UTR found in the file; files without gene features list their own types |
 | BLAST hits | **Hit regions** (the aligned part of each subject) or **Whole subject sequences** (each subject hit, once) |
-| Attribute filter | `key=value1, value2`, e.g. `gene_biotype=protein_coding` or, for BLAST, `query=q1` |
-| Label sequences by | Text written after the location, e.g. gene ID or the BLAST query |
 | Upstream / Downstream flank | Extra bases, strand aware |
 | Join exon / CDS / UTR pieces | One spliced sequence per transcript |
 

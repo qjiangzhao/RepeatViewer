@@ -5193,6 +5193,58 @@ def reference_genome_combo_label(
     return genome.name
 
 
+def _name_sort_key(name: str) -> list:
+    """Case-insensitive natural order: ctg2 before ctg10."""
+    return [
+        (0, int(part), "") if part.isdigit() else (1, 0, part)
+        for part in re.split(r"(\d+)", str(name or "").casefold())
+        if part
+    ]
+
+
+def _resolved_source(db) -> str | None:
+    try:
+        return str(Path(db.source_fasta).expanduser().resolve())
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def sorted_blast_databases(
+    project: RepeatViewerProject | None,
+    molecule_type: str | None = BLAST_MOLECULE_NUCL,
+    *,
+    exclude_path: Path | str | None = None,
+) -> list:
+    """Manage Database entries sorted by name, without repeats.
+
+    Entries of another molecule type are left out; so is any entry whose
+    FASTA is ``exclude_path`` (the reference genome, which is listed first on
+    its own) and any later entry pointing at a FASTA already listed.
+    """
+    if project is None:
+        return []
+    seen: set[str] = set()
+    if exclude_path is not None:
+        try:
+            seen.add(str(Path(exclude_path).expanduser().resolve()))
+        except (OSError, TypeError, ValueError):
+            pass
+    result = []
+    databases = [
+        db
+        for db in (getattr(project, "blast_databases", ()) or ())
+        if molecule_type is None or getattr(db, "molecule_type", None) == molecule_type
+    ]
+    for db in sorted(databases, key=lambda d: _name_sort_key(getattr(d, "name", ""))):
+        source = _resolved_source(db)
+        if source is not None:
+            if source in seen:
+                continue
+            seen.add(source)
+        result.append(db)
+    return result
+
+
 class GenomeBlastDatabaseRow(QWidget):
     """Genome combo matching Blast Database: reference genome + nucleotide DBs + Manage."""
 
@@ -5303,12 +5355,10 @@ class GenomeBlastDatabaseRow(QWidget):
             )
 
             model = self._combo.model()
-            databases = (
-                list(self._project.blast_databases) if self._project is not None else []
+            databases = sorted_blast_databases(
+                self._project, exclude_path=self._project_genome
             )
             for db in databases:
-                if db.molecule_type != BLAST_MOLECULE_NUCL:
-                    continue
                 ready = blast_database_is_ready(db)
                 label = db.name if ready else f"{db.name} (unavailable — index files missing)"
                 data = str(Path(db.source_fasta).expanduser().resolve())
@@ -5324,7 +5374,11 @@ class GenomeBlastDatabaseRow(QWidget):
                 resolved = str(Path(str(target)).expanduser().resolve())
                 index = self._combo.findData(resolved)
                 if index < 0 and self._project_genome is not None:
-                    if resolved == str(self._project_genome):
+                    try:
+                        reference = str(self._project_genome.expanduser().resolve())
+                    except OSError:
+                        reference = str(self._project_genome)
+                    if resolved in (reference, str(self._project_genome)):
                         index = 0
                 if index < 0:
                     self._combo.addItem(Path(resolved).name, resolved)
@@ -5472,8 +5526,8 @@ class PanGenomeBlastListWidget(QWidget):
             return None
         databases = [
             db
-            for db in self._project.blast_databases
-            if db.molecule_type == BLAST_MOLECULE_NUCL and blast_database_is_ready(db)
+            for db in sorted_blast_databases(self._project)
+            if blast_database_is_ready(db)
         ]
         if not databases:
             return None
@@ -6043,9 +6097,8 @@ class HmmerParamsDialog(QDialog):
             current = self._database.currentData()
         self._database.clear()
         self._database.addItem("Select an HMM database…", "")
-        for db in load_user_databases_from_settings():
-            if not db.is_hmm:
-                continue
+        hmm_databases = [db for db in load_user_databases_from_settings() if db.is_hmm]
+        for db in sorted(hmm_databases, key=lambda d: _name_sort_key(d.name)):
             label = f"{db.name} ({db.display_type_label})"
             self._database.addItem(label, db.name)
         if current:
@@ -8357,6 +8410,7 @@ class BlastParamsDialog(QDialog):
     ) -> None:
         target = combo.currentData() if selected_name is _KEEP_CURRENT else selected_name
         combo.clear()
+        genome = None
         if molecule_type == BLAST_MOLECULE_NUCL:
             genome = (
                 self._project.genome_file
@@ -8367,9 +8421,21 @@ class BlastParamsDialog(QDialog):
         else:
             combo.addItem("Select a protein database…", None)
         model = combo.model()
-        for db in self._project.blast_databases:
-            if db.molecule_type != molecule_type:
-                continue
+        reference_db_names: set[str] = set()
+        databases = sorted_blast_databases(
+            self._project,
+            molecule_type,
+            exclude_path=genome if molecule_type == BLAST_MOLECULE_NUCL else None,
+        )
+        if molecule_type == BLAST_MOLECULE_NUCL and genome is not None:
+            # A database built from the reference is shown once, as the reference.
+            listed = {id(db) for db in databases}
+            reference_db_names = {
+                db.name
+                for db in sorted_blast_databases(self._project, molecule_type)
+                if id(db) not in listed
+            }
+        for db in databases:
             ready = blast_database_is_ready(db)
             label = db.name if ready else f"{db.name} (unavailable — index files missing)"
             combo.addItem(label, db.name)
@@ -8377,6 +8443,8 @@ class BlastParamsDialog(QDialog):
                 item = model.item(combo.count() - 1)
                 if item is not None:
                     item.setEnabled(False)
+        if target in reference_db_names:
+            target = None
         index = combo.findData(target) if target is not None else 0
         combo.setCurrentIndex(index if index >= 0 else 0)
 

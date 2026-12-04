@@ -105,6 +105,7 @@ from repeatviewer.backends.sequence_features import (
     resolve_features_gff_path,
     resolve_sidecar_path,
     save_annotations_multi,
+    uniquify_record_ids,
     write_aligned_fasta_rows,
     write_fasta_rows,
 )
@@ -667,7 +668,36 @@ def _elide_middle(fm: QFontMetrics, text: str, width: int) -> str:
 # Hover magnifier for sequence names: names drawn below this point size (or
 # cut off with "…") show at a readable size in a small popup under the cursor.
 _NAME_MAGNIFY_BELOW_PT = 11
-_NAME_MAGNIFY_PT = 15
+_NAME_MAGNIFY_PT = 12
+# Longest hover text (ID + FASTA description); longer text ends with "…".
+_NAME_MAGNIFY_MAX_CHARS = 100
+
+
+def _fasta_header_descriptions(path: Path) -> dict[str, str]:
+    """Map (uniquified) record id → FASTA description after the first space.
+
+    Reads header lines only. Ids are uniquified exactly like the row loaders
+    so duplicate headers (``name#2``) still find their own description.
+    """
+    from repeatviewer.backends.large_fasta import open_fasta_text
+
+    raw_ids: list[str] = []
+    descs: list[str] = []
+    try:
+        with open_fasta_text(path) as handle:
+            for line in handle:
+                if not line.startswith(">"):
+                    continue
+                header = line[1:].strip()
+                parts = header.split(None, 1)
+                if not parts:
+                    continue
+                raw_ids.append(parts[0])
+                descs.append(parts[1].strip() if len(parts) > 1 else "")
+    except (OSError, ValueError, EOFError):
+        return {}
+    ids = uniquify_record_ids(raw_ids)
+    return {rid: desc for rid, desc in zip(ids, descs) if desc}
 
 
 class _NameMagnifier(QLabel):
@@ -676,7 +706,9 @@ class _NameMagnifier(QLabel):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(
             parent,
-            Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint,
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowTransparentForInput,
         )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -706,12 +738,16 @@ class _NameMagnifier(QLabel):
             fg = color.name() if color is not None else ("#f2f2f2" if dark else "#1b1b1b")
             self.setStyleSheet(
                 f"QLabel {{ background-color: {bg}; color: {fg}; "
-                f"border: 1px solid {border}; border-radius: 4px; padding: 3px 8px; }}"
+                f"border: 1px solid {border}; border-radius: 4px; padding: 1px 4px; }}"
             )
             self.setText(text)
-            self.adjustSize()
-        # Keep the popup on the screen holding the anchor.
-        pos = QPoint(anchor.x(), anchor.y() - self.height() // 2)
+            # sizeHint, not adjustSize(): adjustSize caps top-level width at
+            # 2/3 of the screen and would clip long headers.
+            self.resize(self.sizeHint())
+        # Sit right on top of the name (text start aligned with the drawn
+        # label), so the full name reads in place across the gap/tracks.
+        lead = self.contentsMargins().left() + 5  # 1px border + 4px padding
+        pos = QPoint(anchor.x() - lead, anchor.y() - self.height() // 2)
         screen = QGuiApplication.screenAt(anchor)
         if screen is not None:
             area = screen.availableGeometry()
@@ -784,6 +820,8 @@ class _NamesColumn(QWidget):
         # Readable-size popup for names that are drawn too small / cut off.
         self._magnifier: _NameMagnifier | None = None
         self._magnified_row = -1
+        # FASTA header text after the ID, shown in the hover label.
+        self._descriptions: dict[str, str] = {}
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
@@ -800,6 +838,11 @@ class _NamesColumn(QWidget):
 
     def label_point_size(self) -> int:
         return int(self._label_point_size)
+
+    def set_descriptions(self, descriptions: dict[str, str] | None) -> None:
+        """FASTA descriptions by record id (hover label shows ``ID description``)."""
+        self._descriptions = dict(descriptions or {})
+        self._hide_magnifier()
 
     def set_rows(
         self,
@@ -948,7 +991,9 @@ class _NamesColumn(QWidget):
         if row < 0:
             self._hide_magnifier()
             return
-        full = f"{row + 1}. {self._record_ids[row]}"
+        rid = self._record_ids[row]
+        full = f"{row + 1}. {rid}"
+        description = self._descriptions.get(rid, "")
         small = int(self._label_point_size) < _NAME_MAGNIFY_BELOW_PT
         elided = False
         if not small:
@@ -956,19 +1001,22 @@ class _NamesColumn(QWidget):
             avail = max(0, self.width() - 2 * _NAME_PAD)
             labels = self._ensure_elided_labels(fm, avail)
             elided = row < len(labels) and labels[row] != full
-        if not (small or elided):
+        if not (small or elided or description):
             self._hide_magnifier()
             return
+        text = f"{full} {description}" if description else full
+        if len(text) > _NAME_MAGNIFY_MAX_CHARS:
+            text = text[: _NAME_MAGNIFY_MAX_CHARS - 1].rstrip() + "…"
         if self._magnifier is None:
             self._magnifier = _NameMagnifier(self)
         emphasize = self._standard_row is not None and row == self._standard_row
         point = max(_NAME_MAGNIFY_PT, int(self._label_point_size))
         top = self._row_tops[row]
         center_y = int(top + self._row_heights[row] / 2)
-        anchor = self.mapToGlobal(QPoint(int(pos.x()) + 16, center_y))
+        anchor = self.mapToGlobal(QPoint(_NAME_PAD, center_y))
         self._magnified_row = row
         self._magnifier.show_name(
-            full,
+            text,
             point,
             anchor,
             dark=_is_dark(self),
@@ -9495,6 +9543,7 @@ class MultiSequenceOverviewPanel(QWidget):
         self._bars.sort_rows(self._rail.sequence_sort_mode())
         self._record_ids = list(self._bars.record_ids())
         self._sync_annotation_kind_filters()
+        self._names.set_descriptions(_fasta_header_descriptions(self._path))
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()
@@ -9582,6 +9631,7 @@ class MultiSequenceOverviewPanel(QWidget):
         self._remember_msa_saved_state()
         self._restore_msa_diff_standard_from_settings()
         self._sync_annotation_kind_filters()
+        self._names.set_descriptions(_fasta_header_descriptions(self._path))
         self._sync_names_column()
         self._update_scale()
         self._sync_header_position_spins()

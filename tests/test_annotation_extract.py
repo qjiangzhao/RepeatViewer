@@ -83,10 +83,9 @@ def test_gff_genes_strand_and_missing(genome: Path, tmp_path: Path) -> None:
     recs = _read_fasta(out)
     assert res.written == 2
     assert res.missing_seqids == {"chrX": 1}
-    assert recs[0][0].startswith("chr1:4-20(+) gene1 gene")
+    assert recs[0][0] == "chr1:4-20(+) gene gene1"
     assert recs[0][1] == CHR1[4:20]
-    assert recs[1][0].startswith("chr1:29-40(-) gene2 gene")
-    assert "revcomp" in recs[1][0]
+    assert recs[1][0] == "chr1:29-40(-) gene gene2"
     assert recs[1][1] == _rc(CHR1[29:40])
 
 
@@ -114,8 +113,8 @@ def test_join_cds_by_parent(genome: Path, tmp_path: Path) -> None:
         ExtractOptions(feature_types=frozenset({"CDS"}), join_parts=True),
     )
     recs = dict(_read_fasta(out))
-    names = [k.split()[0] for k in recs]
-    assert names == ["tx1", "tx2"]
+    # Location first (outer span) so Extend works; type, transcript, pieces follow.
+    assert list(recs) == ["chr1:4-20(+) CDS tx1 joined=2", "chr1:29-40(-) CDS tx2 joined=2"]
     seqs = list(recs.values())
     assert seqs[0] == CHR1[4:8] + CHR1[14:20]
     assert seqs[1] == _rc(CHR1[29:33] + CHR1[37:40])
@@ -148,8 +147,8 @@ def test_gtf_join_by_transcript(genome: Path, tmp_path: Path) -> None:
     out = tmp_path / "out.fa"
     extract_annotation_sequences(genome, ann, out, ExtractOptions(join_parts=True))
     recs = _read_fasta(out)
-    # t2 is one exon, so it is a single interval named by its location
-    assert [r[0].split()[0] for r in recs] == ["t1", "chr2:5-8(+)"]
+    # t1 (joined) is named by its outer span, t2 (one exon) by its interval
+    assert [r[0].split()[0] for r in recs] == ["chr2:0-13(+)", "chr2:5-8(+)"]
     assert recs[0][1] == CHR2[0:3] + CHR2[10:13]
     assert recs[1][1] == CHR2[5:8]
 
@@ -166,9 +165,9 @@ def test_bed_and_bed12_and_chr_alias(genome: Path, tmp_path: Path) -> None:
     out = tmp_path / "out.fa"
     extract_annotation_sequences(genome, ann, out, ExtractOptions())
     recs = _read_fasta(out)
-    assert recs[0][0].split()[:2] == ["chr1:0-5(-)", "first"] and recs[0][1] == _rc(CHR1[0:5])
+    assert recs[0][0].split()[:3] == ["chr1:0-5(-)", "BED", "first"] and recs[0][1] == _rc(CHR1[0:5])
     assert recs[1][1] == CHR2
-    assert recs[2][0].split() == ["chr1:10-12(+)", "BED_interval"] and recs[2][1] == CHR1[10:12]
+    assert recs[2][0].split() == ["chr1:10-12(+)", "BED"] and recs[2][1] == CHR1[10:12]
     extract_annotation_sequences(genome, ann, out, ExtractOptions(join_parts=True))
     recs = _read_fasta(out)
     assert recs[1][1] == CHR2[0:3] + CHR2[10:14]
@@ -228,7 +227,7 @@ def test_feature_past_sequence_end_is_skipped_like_bedtools(genome: Path, tmp_pa
     out = tmp_path / "out.fa"
     res = extract_annotation_sequences(genome, ann, out, ExtractOptions())
     assert res.beyond_end == 1
-    assert [r[0].split()[1] for r in _read_fasta(out)] == ["ok"]
+    assert [r[0].split()[2] for r in _read_fasta(out)] == ["ok"]
     # with flanks it is cut at the end instead (bedtools slop, then getfasta)
     res = extract_annotation_sequences(genome, ann, out, ExtractOptions(upstream=1))
     assert res.beyond_end == 0
@@ -287,8 +286,8 @@ def test_extracted_sequences_can_be_extended(genome: Path, tmp_path: Path) -> No
     n, kept = extend_sequences_by_header(str(out), str(genome), 3, 2, sizes, str(ext))
     assert kept == [] and n == len(_read_fasta(out))
     recs = dict(_read_fasta(ext))
-    assert recs["chr1:1-22(+)"] == CHR1[1:22]  # gene1 (+): 3 left, 2 right
-    assert recs["chr1:27-43(-)"] == _rc(CHR1[27:43])  # gene2 (-): mirrored
+    assert recs["chr1:1-22(+) gene gene1"] == CHR1[1:22]  # 3 left, 2 right; type kept
+    assert recs["chr1:27-43(-) gene gene2"] == _rc(CHR1[27:43])  # (-): mirrored
     # Extending by 0 gives back exactly the extracted sequence.
     same = tmp_path / "same.fa"
     extend_sequences_by_header(str(out), str(genome), 0, 0, sizes, str(same))
@@ -316,16 +315,19 @@ def test_blast_table_is_an_input(genome: Path, tmp_path: Path) -> None:
     extract_annotation_sequences(genome, table, out, ExtractOptions())
     recs = _read_fasta(out)
     assert [r[0] for r in recs] == [
-        "chr1:4-20(+) q1 BLAST_hit",
-        "chr1:29-40(-) q2 BLAST_hit revcomp",
-        "chr2:0-5(+) q3 BLAST_hit",
+        "chr1:4-20(+) BLAST_hit q1",
+        "chr1:29-40(-) BLAST_hit q2",
+        "chr2:0-5(+) BLAST_hit q3",
     ]
     assert recs[0][1] == CHR1[4:20] and recs[1][1] == _rc(CHR1[29:40])
     assert default_output_name(table, ExtractOptions()) == "hits_bn_hits.fa"
-    # whole subjects, once each, named as in the genome
+    # whole subjects, once each, named by location so Extend still works
     whole = ExtractOptions(whole_sequences=True)
     extract_annotation_sequences(genome, table, out, whole)
-    assert _read_fasta(out) == [("chr1", CHR1), ("chr2", CHR2)]
+    assert _read_fasta(out) == [
+        (f"chr1:0-{len(CHR1)}(+) BLAST_subject", CHR1),
+        (f"chr2:0-{len(CHR2)}(+) BLAST_subject", CHR2),
+    ]
     assert default_output_name(table, whole) == "hits_bn_subjects.fa"
     # filter by query
     extract_annotation_sequences(
@@ -346,4 +348,5 @@ def test_blast_sam_needs_whole_subjects(genome: Path, tmp_path: Path) -> None:
     with pytest.raises(AnnotationExtractError, match="Whole subject"):
         extract_annotation_sequences(genome, sam, out, ExtractOptions())
     extract_annotation_sequences(genome, sam, out, ExtractOptions(whole_sequences=True))
-    assert [r[0] for r in _read_fasta(out)] == ["chr2", "chr1"]
+    assert [r[0].split(":")[0] for r in _read_fasta(out)] == ["chr2", "chr1"]
+    assert all(r[0].endswith("(+) BLAST_subject") for r in _read_fasta(out))

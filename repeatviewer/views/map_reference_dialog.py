@@ -1437,11 +1437,9 @@ class MapReferenceDialog(QDialog):
             reload_blast_databases_into_project(self._project)
         except Exception:  # noqa: BLE001 - registry reload is best effort
             pass
-        return [
-            db
-            for db in (getattr(self._project, "blast_databases", ()) or ())
-            if getattr(db, "molecule_type", None) == BLAST_MOLECULE_NUCL
-        ]
+        from repeatviewer.views.tool_dialogs import sorted_blast_databases
+
+        return sorted_blast_databases(self._project, BLAST_MOLECULE_NUCL)
 
     def _database_reference_paths(self) -> set[str]:
         paths: set[str] = set()
@@ -1473,14 +1471,22 @@ class MapReferenceDialog(QDialog):
             act.triggered.connect(
                 lambda _c=False, p=genome: self._set_reference_from_database(p)
             )
-        databases = self._nucleotide_databases()
-        if databases:
-            menu.addSeparator()
-        for db in databases:
+        try:
+            reference = genome.expanduser().resolve() if genome is not None else None
+        except OSError:
+            reference = genome
+        databases = []
+        for db in self._nucleotide_databases():
             try:
                 path = Path(db.source_fasta).expanduser().resolve()
             except (OSError, TypeError, ValueError):
                 continue
+            if reference is not None and path == reference:
+                continue  # already listed as the reference genome
+            databases.append((db, path))
+        if databases:
+            menu.addSeparator()
+        for db, path in databases:
             available = path.is_file()
             text = db.name if available else f"{db.name} (unavailable — FASTA missing)"
             act = menu.addAction(text)

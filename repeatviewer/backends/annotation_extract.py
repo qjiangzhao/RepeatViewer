@@ -349,8 +349,8 @@ class ExtractOptions:
     #: Attribute used for the FASTA name (``NAME_AUTO`` / ``NAME_LOCATION``).
     name_key: str = NAME_AUTO
     line_width: int = 60
-    #: BLAST input: write each hit subject's whole sequence once (named as in
-    #: the FASTA) instead of the hit regions.
+    #: BLAST input: write each hit subject's whole sequence once (named
+    #: name:0-length(+)) instead of the hit regions.
     whole_sequences: bool = False
 
 
@@ -613,9 +613,18 @@ def extract_annotation_sequences(
                     )
                     continue
                 if opts.whole_sequences:
-                    # The whole subject, named as in the FASTA (once each).
+                    # The whole subject once, named by its location like every
+                    # other record, so MSA Extend can still use it.
                     if entry.name in used:
                         continue
+                    used[entry.name] = 1
+                    seq = large_fasta.fetch(index, entry.name, 1, entry.length, handle=fh)
+                    out.write(f">{_safe_name(entry.name)}:0-{entry.length}(+) "
+                              "BLAST_subject\n")
+                    out.write(_wrap(seq, opts.line_width))
+                    result.written += 1
+                    result.total_bases += len(seq)
+                    continue
                     used[entry.name] = 1
                     seq = large_fasta.fetch(index, entry.name, 1, entry.length, handle=fh)
                     out.write(f">{entry.name}\n")
@@ -646,21 +655,17 @@ def extract_annotation_sequences(
                 # Strand as written: "-" only when reverse-complemented, so Extend
                 # returns the same orientation.
                 loc = f"{item.seqid}:{start - 1}-{end}({'-' if minus else '+'})"
+                # Fixed name: chrom:start-end(strand) type [name] [joined=N].
+                # The location (0-based start, like bedtools getfasta) is always
+                # first so MSA Extend can extend every record; joined pieces give
+                # their outer span, so Extend returns the genomic region.
+                base = _safe_name(loc)
+                desc = ["BED" if item.feature_type == BED_TYPE else item.feature_type]
                 feature_name = _safe_name(item.name)
-                if len(parts) == 1:
-                    # One genome interval: the name is chrom:start-end(strand)
-                    # (0-based start, like bedtools getfasta and RepeatViewer
-                    # BLAST hits) so MSA Extend can extend it. The feature
-                    # name follows as the description.
-                    base = _safe_name(loc)
-                    desc = ([feature_name] if feature_name else []) + [item.feature_type]
-                else:
-                    # Joined pieces are not one interval, so they keep the
-                    # feature name; Extend leaves them unchanged.
-                    base = feature_name or f"{item.seqid}_{start}_{end}"
-                    desc = [loc, item.feature_type, f"joined={len(parts)}"]
-                if minus:
-                    desc.append("revcomp")
+                if feature_name:
+                    desc.append(feature_name)
+                if len(parts) > 1:
+                    desc.append(f"joined={len(parts)}")
                 count = used.get(base, 0) + 1
                 used[base] = count
                 name = base if count == 1 else f"{base}_{count}"

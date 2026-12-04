@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
@@ -68,9 +69,11 @@ from repeatviewer.views.tool_dialogs import (
     dialog_should_run,
     make_cancel_save_run_bar,
     make_process_output_box,
+    settings_form_label_column_width,
     sync_form_field_column_spacers,
     tool_params_dialog_width,
 )
+from repeatviewer.views.tool_dialogs import GenomeBlastDatabaseRow, _name_sort_key
 from repeatviewer.widgets.combo_boxes import NoWheelComboBox as QComboBox
 from repeatviewer.widgets.help_button import field_with_help
 from repeatviewer.widgets.selected_inputs_label import with_selected_inputs_labels
@@ -84,7 +87,6 @@ _ANNOTATION_FILTER = (
     "*.out *.blast *.blastn *.m8 *.xml *.json *.sam);;All files (*)"
 )
 _FASTA_FILTER = "FASTA (*.fa *.fasta *.fna *.fas *.fa.gz *.fasta.gz *.fna.gz);;All files (*)"
-_NAME_CHOICES = ("Auto", "ID", "Name", "gene_id", "transcript_id", "Parent", "Location")
 
 _INPUTS_HELP = (
     "<b>Use selected files</b> (default): the GFF3, GTF, BED or BLAST output files "
@@ -99,8 +101,8 @@ _BLAST_HELP = (
     "<b>Hit regions</b>: the aligned part of each subject (sstart..send), named "
     "chrom:start-end(strand) so MSA Extend can extend it; minus-strand hits are "
     "reverse-complemented. Flanks add sequence around each hit.<br><br>"
-    "<b>Whole subject sequences</b>: every subject that was hit, once, named as "
-    "in the FASTA (for example whole contigs or reads). SAM and text reports "
+    "<b>Whole subject sequences</b>: every subject that was hit, once, named "
+    "name:0-length(+) (for example whole contigs or reads). SAM and text reports "
     "-outfmt 1-4 have no subject positions, so only this choice works for them."
 )
 _SETTINGS_HELP = (
@@ -198,8 +200,9 @@ def extract_options_for(summary: AnnotationSummary | None,
         strand_aware=s.strand_aware,
         upstream=int(s.upstream),
         downstream=int(s.downstream),
-        join_parts=s.join_parts,
-        name_key=s.name_key or NAME_AUTO,
+        # Only files with pieces (Parent / transcript_id / BED12) can be joined.
+        join_parts=s.join_parts and (summary is None or summary.has_parts),
+        name_key=NAME_AUTO,  # fixed label (qian 2026-12-04)
     )
 
 
@@ -283,6 +286,39 @@ class _GenomeCombo(QComboBox):
         return Path(str(data)) if data and data != _BROWSE else None
 
 
+class _GenomeRow(GenomeBlastDatabaseRow):
+    """BLAST's genome/database picker. Without a project (tests) it lists the
+    given genomes instead."""
+
+    def __init__(self, parent, *, project, reference: Path | None,
+                 genomes: list[tuple[str, Path]]) -> None:
+        super().__init__(parent, project=project, project_genome=reference,
+                         manage_title="Manage Database", show_manage=project is not None)
+        self.user_chosen = False
+        self._combo.activated.connect(self._mark_chosen)
+        if project is None:
+            for label, path in genomes:
+                if self._combo.findData(str(path)) < 0 and path != reference:
+                    self._combo.addItem(label, str(path))
+
+    def _mark_chosen(self, *_a) -> None:
+        self.user_chosen = True
+
+    def _on_database_picked(self, payload) -> None:
+        self.user_chosen = True
+        super()._on_database_picked(payload)
+
+    def select_path(self, key: str) -> None:
+        self.refresh(selected_path=key)
+
+    def path(self) -> Path | None:
+        selected = self.selected_path()
+        return Path(selected) if selected else None
+
+    def currentData(self):  # noqa: N802 - used like a combo by the dialog
+        return self._combo.currentData()
+
+
 def _spin(value: int, parent) -> QSpinBox:
     spin = QSpinBox(parent)
     spin.setRange(0, 10_000_000)
@@ -318,8 +354,7 @@ class AnnotationExtractDialog(QDialog):
         self.setWindowTitle(f"{TITLE} parameters")
         self._project = project
         #: Callable giving (genomes, reference) again after Manage Database.
-        self._genome_source = genome_source
-        self._db_manager = None
+        self._genome_source = genome_source  # kept for callers; list comes from BLAST's
         s = initial or AnnotationExtractSettings()
         self._compact_size: QSize | None = None
         self._panel_files = [Path(p) for p in (panel_files or [])]
@@ -373,15 +408,11 @@ class AnnotationExtractDialog(QDialog):
         inputs_form.addRow(_form_section_separator())
 
         # ---- Settings (Extract tab) ----------------------------------------
-        self._genome = _GenomeCombo(list(genomes or []), reference, self)
-        self._genome_field = QWidget(self)
-        gl = QVBoxLayout(self._genome_field)
-        gl.setContentsMargins(0, 0, 0, 0)
-        gl.setSpacing(6)
-        gl.addWidget(self._genome)
-        manage = QPushButton("Manage Database", self._genome_field)
-        manage.clicked.connect(self._manage_databases)
-        gl.addWidget(manage, 0, Qt.AlignmentFlag.AlignLeft)
+        # Same list as BLAST's Database (reference genome + every nucleotide
+        # database in Manage Database) with its Manage Database button.
+        self._genome = _GenomeRow(self, project=project, reference=reference,
+                                  genomes=list(genomes or []))
+        self._genome_field = self._genome
 
         self._blast_regions = QRadioButton("Hit regions", self)
         self._blast_whole = QRadioButton("Whole subject sequences", self)
@@ -404,7 +435,8 @@ class AnnotationExtractDialog(QDialog):
         self._types_grid.setHorizontalSpacing(16)
         self._types_grid.setVerticalSpacing(2)
         self._type_checks: dict[str, QCheckBox] = {}
-        self._types_more: QPushButton | None = None
+        self._types_more: QWidget | None = None
+        self._type_rows: list[QWidget] = []
         self._types_expanded = False
         self._types_note = QLabel(self)
         self._types_note.setObjectName("ToolHintLabel")
@@ -417,17 +449,6 @@ class AnnotationExtractDialog(QDialog):
         self._filter.setToolTip(
             "Keep features whose attribute contains any of the values "
             "(case-insensitive). Format: key=value1, value2"
-        )
-        self._name_by = QComboBox(self)
-        self._name_by.setEditable(True)
-        self._name_by.setFixedWidth(TOOL_PARAMS_FIELD_WIDTH)
-        for choice in _NAME_CHOICES:
-            self._name_by.addItem(choice)
-        self._name_by.setCurrentText(s.name_key or NAME_AUTO)
-        self._name_by.setToolTip(
-            "Each sequence is named chrom:start-end(strand), so MSA Extend can "
-            "extend it. This attribute is added after it as a label. Auto: ID, "
-            "Name, transcript_id, … (BED: the name column). Location: no label."
         )
         self._upstream = _spin(s.upstream, self)
         self._downstream = _spin(s.downstream, self)
@@ -477,7 +498,6 @@ class AnnotationExtractDialog(QDialog):
         # Attribute filter removed from the window (qian, 2026-12-04).
         self._filter.setText("")
         self._filter.hide()
-        form.addRow("Label sequences by:", self._name_by)
         form.addRow("Upstream flank:", self._upstream)
         form.addRow("Downstream flank:", self._downstream)
         form.addRow("", self._strand)
@@ -505,8 +525,11 @@ class AnnotationExtractDialog(QDialog):
         about = QLabel(
             "Sequences are cut by RepeatViewer itself (no external program). Output "
             "matches <code>bedtools getfasta -s</code>; joined pieces match "
-            "<code>-split</code>. BLAST hit regions are named like RepeatViewer's own "
-            "BLAST sequences, so MSA Extend works on them.", options_tab)
+            "<code>-split</code>. Every sequence is named "
+            "<code>chrom:start-end(strand) type name</code>, e.g. "
+            "<code>&gt;chr1:999-2500(+) gene AT1G01010</code> (0-based start, as "
+            "bedtools), so MSA Extend works on all of them. Joined pieces give their "
+            "outer span and <code>joined=N</code>.", options_tab)
         about.setWordWrap(True)
         about.setObjectName("ToolHintLabel")
         ol.addWidget(about)
@@ -659,42 +682,79 @@ class AnnotationExtractDialog(QDialog):
             self._types_more.setParent(None)
             self._types_more.deleteLater()
             self._types_more = None
+        for row_widget in self._type_rows:
+            row_widget.setParent(None)
+            row_widget.deleteLater()
+        self._type_rows = []
         boxes: list[QCheckBox] = []
         for key in order:
             box = QCheckBox(f"{labels[key]}  ({counts[key]:,})", self._types_box)
             box.ensurePolished()
-            boxes.append(box)
-        # As many columns as fit without one label covering the next.
-        widest = max((b.sizeHint().width() for b in boxes), default=0) + 16
-        room = max(TOOL_PARAMS_FIELD_WIDTH + 120, 380)
-        columns = max(1, min(3, room // widest)) if widest else 1
-        for i, (key, box) in enumerate(zip(order, boxes)):
             box.setMinimumWidth(box.sizeHint().width())
             box.setProperty("group_key", key)
             box.setChecked(key in self._wanted_groups
                            or (tick_all_raw and key.startswith(RAW_TYPE_PREFIX))
                            or (tick_gene and key == (genes[0] if genes else "")))
             box.toggled.connect(self._update_note)
-            self._types_grid.addWidget(box, i // columns, i % columns)
             self._type_checks[key] = box
-        # Many types: show the first rows only, with More… for the rest.
-        limit = max(4, columns * 2)
-        hidden = len(boxes) - limit
-        if hidden > 0:
-            for box in boxes[limit:]:
-                box.setVisible(self._types_expanded)
-            more = QPushButton(self._types_box)
-            more.setFlat(True)
-            more.setCursor(Qt.CursorShape.PointingHandCursor)
-            more.setStyleSheet("QPushButton { color: palette(link); border: none; "
-                               "padding: 0; text-align: left; }")
-            more.setText("Fewer" if self._types_expanded else f"More… ({hidden} more)")
-            more.clicked.connect(self._toggle_more_types)
-            shown = len(boxes) if self._types_expanded else limit
-            row = (shown + columns - 1) // columns
-            self._types_grid.addWidget(more, row, 0, 1, columns,
-                                       Qt.AlignmentFlag.AlignLeft)
-            self._types_more = more
+            boxes.append(box)
+        # Flow: as many checkboxes on a line as fit the field column, then wrap.
+        gap = 16
+        room = self._types_room()
+        lines: list[list[QCheckBox]] = []
+        used = 0
+        for box in boxes:
+            w = box.sizeHint().width()
+            if lines and used + gap + w <= room:
+                lines[-1].append(box)
+                used += gap + w
+            else:
+                lines.append([box])
+                used = w
+        # Many types: show the first two lines only, with More… for the rest.
+        collapsed = len(lines) > 2 and not self._types_expanded
+        shown_lines = lines[:2] if collapsed else lines
+        hidden = sum(len(line) for line in lines[2:])
+        for r, line in enumerate(lines):
+            row_widget = QWidget(self._types_box)
+            hl = QHBoxLayout(row_widget)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(gap)
+            for box in line:
+                box.setParent(row_widget)
+                hl.addWidget(box)
+            hl.addStretch(1)
+            self._types_grid.addWidget(row_widget, r, 0)
+            row_widget.setVisible(r < len(shown_lines))
+            for box in line:
+                box.setVisible(True)
+            self._type_rows.append(row_widget)
+        if len(boxes) > 1 or len(lines) > 2:
+            # Footer links: Select all / Deselect all, and More… / Fewer.
+            footer = QWidget(self._types_box)
+            fl = QHBoxLayout(footer)
+            fl.setContentsMargins(0, 0, 0, 0)
+            fl.setSpacing(14)
+
+            def link(text: str, slot) -> QPushButton:
+                b = QPushButton(text, footer)
+                b.setFlat(True)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setStyleSheet("QPushButton { color: palette(link); border: none; "
+                                "padding: 0; text-align: left; }")
+                b.clicked.connect(slot)
+                fl.addWidget(b)
+                return b
+
+            if len(boxes) > 1:
+                link("Select all", lambda: self._set_all_types(True))
+                link("Deselect all", lambda: self._set_all_types(False))
+            if len(lines) > 2:
+                link(f"More… ({hidden} more)" if collapsed else "Fewer",
+                     self._toggle_more_types)
+            fl.addStretch(1)
+            self._types_grid.addWidget(footer, len(lines), 0)
+            self._types_more = footer  # removed with the rows on refresh
         if not files:
             note = "Select a GFF, GTF, BED or BLAST file first."
         elif not order and not blast_files:
@@ -732,52 +792,19 @@ class AnnotationExtractDialog(QDialog):
             self._compact_size = None
             QTimer.singleShot(0, self._fit_to_content)
 
-    # ------------------------------------------------------ Manage Database
+    def _types_room(self) -> int:
+        """Width of the field column the Feature types checkboxes may use."""
+        label_w = settings_form_label_column_width(self, self._settings_forms) \
+            if getattr(self, "_settings_forms", None) else 180
+        dialog_w = max(self.width() if self.isVisible() else 0,
+                       tool_params_dialog_width(
+                           define_inputs=self.input_source() == ALIGN_INPUT_DEFINE))
+        # dialog margins 22+22, page margins 16+16, form spacing 12
+        return max(220, dialog_w - 88 - label_w - 12)
 
-    def _manage_databases(self) -> None:
-        """Same Manage Database window as BLAST; a picked genome is selected here."""
-        from repeatviewer.views.blast_database_dialog import BlastDatabaseManagerDialog
-
-        if self._project is None:
-            return
-        existing = self._db_manager
-        if existing is not None and existing.isVisible():
-            existing.raise_()
-            existing.activateWindow()
-            return
-        dialog = BlastDatabaseManagerDialog(self._project, parent=self)
-        self._db_manager = dialog
-        dialog.references_changed.connect(lambda: self._reload_genomes())
-        dialog.finished.connect(self._on_manager_finished)
-        dialog.set_pick_mode(True, callback=self._on_database_picked,
-                             role_filter="blast", compatible="blast_nucl")
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
-
-    def _on_database_picked(self, payload) -> None:
-        from repeatviewer.views.manage_references_dialog import fasta_path_from_database_pick
-
-        path = fasta_path_from_database_pick(payload)
-        if path is None:
-            return
-        self._reload_genomes(keep=str(Path(path).expanduser().resolve()))
-        self._genome.user_chosen = True
-
-    def _on_manager_finished(self, _result: int = 0) -> None:
-        self._db_manager = None
-        self._reload_genomes()
-
-    def _reload_genomes(self, keep: str | None = None) -> None:
-        if self._genome_source is None:
-            if keep:
-                self._genome.select_path(keep)
-            return
-        genomes, reference = self._genome_source()
-        current = self._genome.currentData()
-        self._genome.reload(list(genomes), reference,
-                            keep=keep or (str(current) if current and current != _BROWSE
-                                          else None))
+    def _set_all_types(self, checked: bool) -> None:
+        for box in self._type_checks.values():
+            box.setChecked(checked)
 
     def _toggle_more_types(self) -> None:
         self._types_expanded = not self._types_expanded
@@ -789,8 +816,7 @@ class AnnotationExtractDialog(QDialog):
             self._blast_only
             and (self._blast_whole.isChecked() or not self._blast_regions.isEnabled())
         )
-        for w in (self._upstream, self._downstream, self._strand, self._filter,
-                  self._name_by):
+        for w in (self._upstream, self._downstream, self._strand, self._filter):
             w.setEnabled(not whole_only)
         self._update_note()
 
@@ -825,7 +851,7 @@ class AnnotationExtractDialog(QDialog):
         return AnnotationExtractSettings(
             type_groups=self._checked_groups(),
             filter_text=self._filter.text().strip(),
-            name_key=self._name_by.currentText().strip() or NAME_AUTO,
+            name_key=NAME_AUTO,
             upstream=self._upstream.value(),
             downstream=self._downstream.value(),
             strand_aware=self._strand.isChecked(),
@@ -842,7 +868,6 @@ class AnnotationExtractDialog(QDialog):
         for key, box in self._type_checks.items():
             box.setChecked(key in self._wanted_groups)
         self._filter.setText(d.filter_text)
-        self._name_by.setCurrentText(d.name_key)
         self._upstream.setValue(d.upstream)
         self._downstream.setValue(d.downstream)
         self._strand.setChecked(d.strand_aware)
@@ -1037,8 +1062,9 @@ def managed_genome_choices(window) -> tuple[list[tuple[str, Path]], Path | None]
             path = Path(managed.path).expanduser().resolve()
         except OSError:
             continue
-        if path.is_file():
+        if path.is_file() and all(p != path for _l, p in genomes):
             genomes.append((str(managed.name or path.name), path))
+    genomes.sort(key=lambda g: _name_sort_key(g[0]))
     if reference is not None:
         label = next((l for l, p in genomes if p == reference), reference.name)
         genomes = [(label, reference)] + [g for g in genomes if g[1] != reference]
