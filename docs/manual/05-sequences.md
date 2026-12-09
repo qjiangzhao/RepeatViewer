@@ -97,7 +97,7 @@ A FASTA larger than 1 GB (256 MB when gzipped) does not load at once. Preview sh
 
 Compressed files: every FASTA name ending in `.gz` or `.bgz` (`.fa.gz`, `.fasta.gz`, `.fna.gz` ...) opens like the plain file, and compressed text files (`.gff3.gz`, `.tsv.gz` ...) open as text. A **bgzip** file (made by `bgzip` or `samtools`) opens regions as fast as a plain file (index `.fai` + `.gzi` next to it). A plain **gzip** file has to be read from its start for every region; Preview then offers **Convert to bgzip**, which writes `<name>_bgzip.fa.gz` once.
 
-> **Tip.** `.fna`, `.ffn` and `.fsa` files are FASTA too.
+> **Tip.** `.fna`, `.ffn`, `.fsa`, `.afa` and `.mfa` files are FASTA too.
 
 ## Sequence operations
 

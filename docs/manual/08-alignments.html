@@ -171,6 +171,10 @@ and reused; with <strong>Keep genome index</strong> the index is kept in a hidde
 <p>An aligned FASTA opens in the alignment viewer: sequence names on the left
 (numbered), the alignment on the right with a ruler, coloured bases, and
 annotations under the rows.</p>
+<p>The file can end in <code>.fa</code>, <code>.fasta</code>, <code>.afa</code> or <code>.mfa</code>, also gzipped
+(<code>.afa.gz</code>). An <code>.aln</code> file opens here when it is FASTA (it starts with <code>&gt;</code>,
+as MAFFT and MUSCLE write it); a Clustal <code>.aln</code> opens as text. A gzipped
+alignment is read-only: uncompress it to delete, move or rename rows.</p>
 <figure id="fig-8-2"><img src="img/msa_boundary.png" alt="The alignment viewer with the Boundary prediction section open." width="994" loading="lazy"><figcaption><b>Figure 8.2.</b> The alignment viewer with the Boundary prediction section open.</figcaption></figure>
 <p>The bar above the alignment:</p>
 <table>

@@ -86,6 +86,11 @@ An aligned FASTA opens in the alignment viewer: sequence names on the left
 (numbered), the alignment on the right with a ruler, coloured bases, and
 annotations under the rows.
 
+The file can end in `.fa`, `.fasta`, `.afa` or `.mfa`, also gzipped
+(`.afa.gz`). An `.aln` file opens here when it is FASTA (it starts with `>`,
+as MAFFT and MUSCLE write it); a Clustal `.aln` opens as text. A gzipped
+alignment is read-only: uncompress it to delete, move or rename rows.
+
 ![The alignment viewer with the Boundary prediction section open.](img/msa_boundary.png)
 
 The bar above the alignment:

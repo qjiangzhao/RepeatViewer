@@ -79,6 +79,8 @@ Shows the selected file. What you see depends on the file type:
 | FASTA, one sequence | **Text**, **Overview** (annotated map) and **Dotplot (Self)** sub-tabs |
 | FASTA, several sequences | Overview of all records, one row each |
 | Aligned FASTA | Alignment viewer (see [Alignments](08-alignments.md#the-alignment-viewer)) |
+| Clustal `.aln` | Text |
+| Any of these as `.gz` or `.bgz` | The same view, read-only (see [Large genomes and compressed files](05-sequences.md#large-genomes-and-compressed-files)) |
 | Tree (`.treefile`, `.nwk`, `.newick`) | Tree viewer (see [Trees](10-trees.md)) |
 | SAM, BAM, CRAM, GFF, GTF, BED | Genome browser (see [Mapping](09-mapping.md)) |
 | PAF, `.1aln` | Alignment dotplot |

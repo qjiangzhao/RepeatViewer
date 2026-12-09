@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
-FASTA_SUFFIXES = (".fa", ".fasta", ".fas", ".fna", ".ffn", ".faa", ".fsa")
+FASTA_SUFFIXES = (".fa", ".fasta", ".fas", ".fna", ".ffn", ".faa", ".fsa", ".afa", ".mfa")
 COMPRESSED_SUFFIXES = (".gz", ".bgz")
 
 KIND_PLAIN = "plain"

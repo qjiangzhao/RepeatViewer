@@ -13,6 +13,10 @@ or your own hand. This file keeps the colours, types and sources of the
 features and is the one true copy. It is hidden in the Files panel and follows
 its FASTA when you rename, move, copy or delete it.
 
+Only the name without its extension counts, so `x.fa` and `x.afa` in one folder
+share `x.seqmap_RV.json`. Give an alignment its own name (for example
+`x_mafft.afa`) to keep its annotations apart from the unaligned sequences.
+
 GFF3, GTF and BED files are written only when you export (see
 [Export](#export)). To get a GFF3 on every save as well, tick **Also write GFF3
 on every Save** in the export window; the file is then `name.fa_RV.gff3`.

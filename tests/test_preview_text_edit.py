@@ -55,7 +55,8 @@ def _answer_prompt(monkeypatch, choice: str) -> list[str]:
     asked: list[str] = []
 
     def fake_exec(box):
-        if box.windowTitle() == "Unsaved Changes":
+        # macOS ignores a message box title, so recognise the prompt by its text.
+        if box.text().startswith("Save changes to"):
             asked.append(box.text())
             box.button(getattr(QMessageBox.StandardButton, choice)).click()
         return 0

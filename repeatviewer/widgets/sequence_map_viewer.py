@@ -10293,7 +10293,9 @@ class SequenceMapPanel(QWidget):
         if wanted == str(data.sequence_id or "") and getattr(data, "sequence", ""):
             return wanted, data.sequence, list(data.features)
         # Load from disk for another record in the same file.
-        for rec in SeqIO.parse(str(self._path), "fasta"):
+        from repeatviewer.backends.large_fasta import open_fasta_text
+
+        for rec in SeqIO.parse(open_fasta_text(self._path), "fasta"):
             rid = str(rec.id)
             if rid == wanted:
                 feats = list((data.features_by_id or {}).get(rid) or [])

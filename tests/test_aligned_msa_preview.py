@@ -353,8 +353,9 @@ def test_overview_annotation_tab_visible_and_wired(
     assert "msa" in tip or "open" in tip
     assert not rail._annotation_sections["manual"].isHidden()
     assert rail.show_annotation_track.isHidden()
-    assert not rail.displayed_annotations_label.isHidden()
-    assert not rail._annotation_kinds_host.isHidden()
+    # Displayed annotations only appears once the file has annotation types.
+    assert rail.displayed_annotations_label.isHidden()
+    assert rail._annotation_kinds_host.isHidden()
     assert panel._auto_ann_checks
     assert callable(panel._on_auto_run_clicked)
     assert callable(panel._on_similarity_run_clicked)
@@ -484,6 +485,7 @@ def test_msa_overview_find_annotation_selects_features_not_sequences(
         "seqB": [SequenceFeature(start=2, end=4, name="other", feature_type="ORF")],
     }
     panel._bars.set_features_in_place(panel._features)
+    panel._sync_annotation_kind_filters()
     panel._bars.set_selected_rows([1])  # prior sequence selection should be cleared
     qapp.processEvents()
 
@@ -526,6 +528,7 @@ def test_msa_overview_find_all_annotations_selects_every_match(
         "seqC": [SequenceFeature(start=1, end=4, name="ORF1", feature_type="ORF")],
     }
     panel._bars.set_features_in_place(panel._features)
+    panel._sync_annotation_kind_filters()
     qapp.processEvents()
 
     rail = panel._rail

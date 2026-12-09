@@ -1299,6 +1299,10 @@ def write_fasta_rows(
     if not sequences:
         raise ValueError("No sequences to write")
     resolved = Path(path).expanduser().resolve()
+    if split_compression(resolved)[1]:
+        raise ValueError(
+            "Compressed files are read-only. Uncompress the file to edit it."
+        )
     siblings = list(record_ids)
     wrap = max(0, int(line_width))
     chunks: list[str] = []

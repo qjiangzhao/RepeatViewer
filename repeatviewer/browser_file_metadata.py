@@ -128,7 +128,11 @@ def _cache_put(path: Path, meta: BrowserFileMetadata) -> None:
 
 def _iter_fasta_blocks(path: Path, block_size: int = _FASTA_SCAN_BLOCK_BYTES):
     """Yield raw byte blocks of a FASTA file, decompressing .gz transparently."""
-    opener = gzip.open(path, "rb") if path.name.lower().endswith(".gz") else path.open("rb")
+    opener = (
+        gzip.open(path, "rb")
+        if path.name.lower().endswith((".gz", ".bgz"))
+        else path.open("rb")
+    )
     with opener as handle:
         while True:
             block = handle.read(block_size)

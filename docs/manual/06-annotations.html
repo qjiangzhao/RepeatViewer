@@ -19,6 +19,9 @@ whether it came from feature detection, a similarity search, Find, a TSD search
 or your own hand. This file keeps the colours, types and sources of the
 features and is the one true copy. It is hidden in the Files panel and follows
 its FASTA when you rename, move, copy or delete it.</p>
+<p>Only the name without its extension counts, so <code>x.fa</code> and <code>x.afa</code> in one folder
+share <code>x.seqmap_RV.json</code>. Give an alignment its own name (for example
+<code>x_mafft.afa</code>) to keep its annotations apart from the unaligned sequences.</p>
 <p>GFF3, GTF and BED files are written only when you export (see
 <a href="#export">Export</a>). To get a GFF3 on every save as well, tick <strong>Also write GFF3
 on every Save</strong> in the export window; the file is then <code>name.fa_RV.gff3</code>.</p>

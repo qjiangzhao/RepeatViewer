@@ -169,3 +169,26 @@ def test_small_chunks_and_odd_endings(tmp_path, monkeypatch):
                 a = rnd.randint(1, len(seq))
                 b = rnd.randint(a, len(seq))
                 assert lf.fetch(index, name, a, b) == seq[a - 1: b], (data, name, a, b)
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [("x.afa", True), ("x.mfa", True), ("x.afa.gz", True), ("x.MFA.bgz", True),
+     ("x.aln", False), ("x.aln.gz", False)],
+)
+def test_alignment_names(name, expected):
+    assert lf.is_fasta_name(name) is expected
+
+
+def test_compressed_fasta_is_never_overwritten(tmp_path):
+    pytest.importorskip("Bio")
+    from repeatviewer.backends.sequence_features import write_fasta_rows
+
+    path = tmp_path / "x.afa.gz"
+    with gzip.open(path, "wt") as handle:
+        handle.write(">a\nAC-GT\n")
+    before = path.read_bytes()
+
+    with pytest.raises(ValueError, match="read-only"):
+        write_fasta_rows(path, ["a"], ["ACAGT"])
+    assert path.read_bytes() == before
