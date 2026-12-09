@@ -2578,9 +2578,13 @@ class TreePanel(QWidget):
         act = menu.addAction("Remove all colours", self.clear_colors)
         act.setEnabled(bool(self._state.colors))
         menu.addSeparator()
+        from repeatviewer.keyboard_shortcuts import show_shortcut
+
         act = menu.addAction("Undo", self.undo)
+        show_shortcut(act, QKeySequence.StandardKey.Undo)
         act.setEnabled(bool(self._undo))
         act = menu.addAction("Redo", self.redo)
+        show_shortcut(act, QKeySequence.StandardKey.Redo)
         act.setEnabled(bool(self._redo))
         menu.addAction("Save tree (.treefile)", self._save_tree_as)
         menu.addAction("Distance matrix…", self._open_distances)

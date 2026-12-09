@@ -81,7 +81,8 @@ def reference_candidates(project=None, remembered: Path | None = None) -> list[t
             targets = []
         for name, path in targets:
             add(f"Pan-genome {name}" if name else "Project genome", path)
-        for g in getattr(project, "managed_genomes", None) or []:
+        managed = list(getattr(project, "managed_genomes", None) or [])
+        for g in sorted(managed, key=lambda g: str(g.name or "").casefold()):
             add(f"Database: {g.name}", g.path)
     return out
 

@@ -28,6 +28,7 @@ from typing import Callable, Sequence
 import numpy as np
 import pandas as pd
 
+from repeatviewer.backends import msa_fast
 from repeatviewer.backends.job_cancel import JobCancelledError
 
 os_type = platform.system()
@@ -165,7 +166,40 @@ def _to_matrix(sequences: Sequence[str]) -> np.ndarray:
 
 
 def _to_rows(matrix: np.ndarray) -> list[str]:
+    if matrix.dtype == np.uint8:
+        return [row.tobytes().decode("latin-1") for row in matrix]
     return ["".join(row) for row in matrix]
+
+
+def _to_byte_matrix(sequences: Sequence[str]) -> np.ndarray | None:
+    """Rows as one uint8 matrix (fast path); ``None`` if not plain ASCII."""
+    try:
+        data = "".join(sequences).encode("ascii")
+    except UnicodeEncodeError:
+        return None
+    n_rows = len(sequences)
+    width = len(sequences[0]) if n_rows else 0
+    return np.frombuffer(data, dtype=np.uint8).reshape(n_rows, width).copy()
+
+
+def _byte_view(matrix: np.ndarray):
+    """(uint8 matrix, was_unicode) for a uint8 or ASCII ``<U1`` matrix, else None.
+
+    The cleaning functions below accept either kind and return the kind they
+    were given; uint8 work is many times faster than NumPy string arrays.
+    """
+    if matrix.dtype == np.uint8:
+        return matrix, False
+    if matrix.dtype == np.dtype("<U1") and matrix.ndim == 2:
+        codes = np.ascontiguousarray(matrix).view(np.uint32)
+        if codes.size and int(codes.max()) >= 128:
+            return None
+        return codes.astype(np.uint8), True
+    return None
+
+
+def _restore(matrix8: np.ndarray, was_unicode: bool) -> np.ndarray:
+    return matrix8.astype(np.uint32).view("<U1") if was_unicode else matrix8
 
 
 def _check_cancel(cancel) -> None:
@@ -182,6 +216,14 @@ def clean_column(matrix: np.ndarray, threshold: float = 0.01) -> np.ndarray:
     Proportions count lowercase a/c/g/t only; the replacement test is
     case-sensitive on lowercase letters, as in TEtrimmer.
     """
+    view = _byte_view(matrix)
+    if view is None:
+        return _clean_column_legacy(matrix, threshold)
+    m8, was_unicode = view
+    return _restore(msa_fast.rare_bases_to_gap(m8, threshold), was_unicode)
+
+
+def _clean_column_legacy(matrix: np.ndarray, threshold: float = 0.01) -> np.ndarray:
     out = matrix.copy()
     if out.size == 0:
         return out
@@ -215,6 +257,30 @@ def remove_gaps_with_similarity_check(
     ``column_mapping`` maps kept index → input index, plus one extra key
     ``len(keep)`` → last + 1 (TEtrimmer's exclusive-end convention).
     """
+    view = _byte_view(matrix)
+    if view is None or matrix.shape[0] == 0:
+        return _remove_gaps_with_similarity_check_legacy(
+            matrix, gap_threshold, simi_check_gap_thre, similarity_threshold, min_nucleotide
+        )
+    m8, was_unicode = view
+    keep = msa_fast.similarity_keep_columns(
+        m8, gap_threshold, simi_check_gap_thre, similarity_threshold, min_nucleotide
+    )
+    if keep.size < 50:
+        return None, None
+    keep_list = keep.tolist()
+    column_mapping = dict(enumerate(keep_list))
+    column_mapping[len(keep_list)] = keep_list[-1] + 1
+    return _restore(np.take(m8, keep, axis=1), was_unicode), column_mapping
+
+
+def _remove_gaps_with_similarity_check_legacy(
+    matrix: np.ndarray,
+    gap_threshold: float = 0.8,
+    simi_check_gap_thre: float = 0.4,
+    similarity_threshold: float = 0.7,
+    min_nucleotide: int = 5,
+):
     n_rows, n_cols = matrix.shape
     keep_list: list[int] = []
     column_mapping: dict[int, int] = {}
@@ -244,6 +310,13 @@ def remove_gaps_with_similarity_check(
 # Code block: consensus (functions.con_generater / con_generater_no_file)
 #####################################################################################################
 def consensus(matrix: np.ndarray, threshold: float = 0.8, ambiguous: str = "N") -> str:
+    view = _byte_view(matrix)
+    if view is None:
+        return _consensus_legacy(matrix, threshold, ambiguous)
+    return msa_fast.consensus_string(view[0], threshold, ambiguous)
+
+
+def _consensus_legacy(matrix: np.ndarray, threshold: float = 0.8, ambiguous: str = "N") -> str:
     upper = np.char.upper(matrix)
     order = ("A", "C", "G", "T")
     counts = np.stack([(upper == b).sum(axis=0) for b in order])  # (4, cols)
@@ -286,6 +359,26 @@ def _first_window_over(
 
 
 def crop_end(
+    matrix: np.ndarray,
+    threshold: float = 16,
+    window_size: int = 20,
+    crop_l: bool = True,
+    crop_r: bool = True,
+) -> np.ndarray:
+    view = _byte_view(matrix)
+    if (
+        view is None
+        or not isinstance(window_size, (int, np.integer))
+        or isinstance(window_size, bool)
+        or window_size <= 0
+    ):
+        return _crop_end_legacy(matrix, threshold, window_size, crop_l, crop_r)
+    m8, was_unicode = view
+    start, end = msa_fast.crop_end_positions(m8, threshold, int(window_size), crop_l, crop_r)
+    return _restore(msa_fast.gap_rows_outside(m8, start, end), was_unicode)
+
+
+def _crop_end_legacy(
     matrix: np.ndarray,
     threshold: float = 16,
     window_size: int = 20,
@@ -337,6 +430,22 @@ def crop_end_by_gap(
     matrix: np.ndarray, gap_threshold: float = 0.05, window_size: int = 300
 ) -> np.ndarray:
     """``boundaryclass.CropEndByGap`` (both ends)."""
+    view = _byte_view(matrix)
+    if (
+        view is None
+        or not isinstance(window_size, (int, np.integer))
+        or isinstance(window_size, bool)
+        or window_size <= 0
+    ):
+        return _crop_end_by_gap_legacy(matrix, gap_threshold, window_size)
+    m8, was_unicode = view
+    start, end = msa_fast.crop_gap_positions(m8, gap_threshold, int(window_size))
+    return _restore(msa_fast.gap_rows_outside(m8, start, end), was_unicode)
+
+
+def _crop_end_by_gap_legacy(
+    matrix: np.ndarray, gap_threshold: float = 0.05, window_size: int = 300
+) -> np.ndarray:
     n_rows, n_cols = matrix.shape
     w = int(window_size)
     out = matrix.copy()
@@ -651,7 +760,10 @@ def boundary_rows(record_ids: Sequence[str], sequences: Sequence[str]) -> list[i
 
 def clean_msa(matrix: np.ndarray):
     """Lowercase (MAFFT case), column clean, gap removal → (gap_sim, column_map)."""
-    lowered = np.char.lower(matrix)
+    if matrix.dtype == np.uint8:
+        lowered = msa_fast.ascii_lower(matrix)
+    else:
+        lowered = np.char.lower(matrix)
     cleaned = clean_column(lowered, threshold=0.01)
     return remove_gaps_with_similarity_check(cleaned)
 
@@ -692,7 +804,8 @@ def predict_boundaries(
     is_sine = te_type.upper().startswith("SINE")
 
     _step(1, "cleaning MSA columns")
-    gap_sim, column_mapping_initial = clean_msa(_to_matrix(seqs))
+    matrix = _to_byte_matrix(seqs)
+    gap_sim, column_mapping_initial = clean_msa(matrix if matrix is not None else _to_matrix(seqs))
     if gap_sim is None:
         raise ValueError("Fewer than 50 columns remain after TEtrimmer column cleaning.")
     result.cleaned_columns = gap_sim.shape[1]

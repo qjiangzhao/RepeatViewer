@@ -3032,7 +3032,7 @@ class MapOptions:
     max_display_reads: int = 2000
     # After SAM output: sort+index with samtools/pysam (disabled for minimap2 PAF).
     sort_and_index_sam: bool = False
-    delete_sam_after_sort_index: bool = False
+    delete_sam_after_sort_index: bool = True
     # Contig-view snapshot (``.rvmap``) beside the alignment; default on.
     generate_rvmap: bool = True
     # Options tab
@@ -3113,8 +3113,11 @@ def load_map_options() -> MapOptions:
         lift_annotations=_to_bool(v.get("lift_annotations"), d.lift_annotations),
         max_display_reads=_num("max_display_reads", d.max_display_reads, int, 50, 100_000),
         sort_and_index_sam=_to_bool(v.get("sort_and_index_sam"), d.sort_and_index_sam),
+        # Saved before 2026-12 the SAM was kept by default; start those from the new
+        # default (delete once the sorted BAM exists) once.
         delete_sam_after_sort_index=_to_bool(
-            v.get("delete_sam_after_sort_index"), d.delete_sam_after_sort_index
+            v.get("delete_sam_after_sort_index") if v.get("delete_sam_v2") else None,
+            d.delete_sam_after_sort_index,
         ),
         generate_rvmap=_to_bool(v.get("generate_rvmap"), d.generate_rvmap),
         right_click_action=_pick("right_click_action", MAP_RIGHT_CLICK_ACTIONS,
@@ -3170,6 +3173,7 @@ def save_map_options(opts: MapOptions) -> None:
             "max_display_reads": opts.max_display_reads,
             "sort_and_index_sam": opts.sort_and_index_sam,
             "delete_sam_after_sort_index": opts.delete_sam_after_sort_index,
+            "delete_sam_v2": True,
             "generate_rvmap": opts.generate_rvmap,
             "right_click_action": opts.right_click_action,
             "show_process_window": opts.show_process_window,

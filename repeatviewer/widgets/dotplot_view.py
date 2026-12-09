@@ -1558,11 +1558,27 @@ class DotplotCanvas(QGraphicsView):
     def _identity_diagonal_segment(
         self, width: float, height: float
     ) -> tuple[QPointF, QPointF] | None:
-        """Main y=x guide (self-diagonal), same role as sequence separators."""
+        """Main y=x guide (self-diagonal), same role as sequence separators.
+
+        Only drawn when y=x really is the self-match line: one sequence
+        against itself, or a matrix with the same sequences in the same order
+        on both axes. A two-sequence cross plot (A vs B) gets no guide, or it
+        shows a false solid diagonal.
+        """
+        if not self._shows_identity_guide():
+            return None
         side = min(float(width), float(height))
         if side < 1.0:
             return None
         return (QPointF(0.0, 0.0), QPointF(side, side))
+
+    def _shows_identity_guide(self) -> bool:
+        item = self._item
+        if item is None or not getattr(item, "_identity_spans", None):
+            return False
+        if self._axis_x or self._axis_y:
+            return [e.name for e in self._axis_x] == [e.name for e in self._axis_y]
+        return True
 
     def _guide_line_segments(
         self, width: float, height: float

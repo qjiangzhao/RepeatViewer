@@ -25,12 +25,15 @@ from repeatviewer.widgets.task_progress import TaskProgressPanel
 class PreviewDuplicateWindow(QWidget):
     """Independent Preview window; file-list clicks in the main app do not change it.
 
-    Uses a Tool window parented to the main window so it stays above RepeatViewer
-    (without ``WindowStaysOnTopHint``, which would cover other apps).
+    A normal window parented to the main window so it closes with the app; the
+    main window raises it again when RepeatViewer is activated
+    (``_raise_preview_duplicate_windows``).
     """
 
+    # A normal window, not Qt.Tool: on macOS Tool windows are utility panels
+    # with smaller close/minimize/zoom buttons than the main window.
     _WINDOW_FLAGS = (
-        Qt.WindowType.Tool
+        Qt.WindowType.Window
         | Qt.WindowType.CustomizeWindowHint
         | Qt.WindowType.WindowTitleHint
         | Qt.WindowType.WindowSystemMenuHint
@@ -145,6 +148,19 @@ class PreviewDuplicateWindow(QWidget):
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
         return QSize(320, 240)
+
+    def confirm_close(self) -> bool:
+        """Unsaved edits made in this window: Save / Don't Save / Cancel."""
+        try:
+            return self._tabs.confirm_close_pages(self._tabs.unsaved_pages())
+        except RuntimeError:
+            return True
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if not self.confirm_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     @staticmethod
     def _snapshot_source_features(source: FilePreviewPage) -> dict | None:

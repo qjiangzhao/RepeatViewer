@@ -2903,6 +2903,28 @@ class FilePreviewPage(QWidget):
     def has_unsaved_changes(self) -> bool:
         return self.has_unsaved_text() or self.has_unsaved_annotations()
 
+    def has_unsaved_msa_edits(self) -> bool:
+        """Alignment edits in the Overview that are not written to the FASTA yet."""
+        for view in self._annotation_views():
+            check = getattr(view, "has_unsaved_msa_edits", None)
+            try:
+                if callable(check) and check():
+                    return True
+            except RuntimeError:
+                continue
+        return False
+
+    def ensure_msa_saved(self, action: str) -> bool:
+        """Before a tool reads this FASTA from disk: Save and Continue / Cancel."""
+        for view in self._annotation_views():
+            ensure = getattr(view, "ensure_msa_saved", None)
+            try:
+                if callable(ensure) and not ensure(action):
+                    return False
+            except RuntimeError:
+                continue
+        return True
+
     def save_annotations_now(self) -> bool:
         """Save button behaviour for the leave-file prompt. True when nothing is left unsaved."""
         for view in self._annotation_views():
@@ -3770,6 +3792,11 @@ class PreviewTabWidget(QTabWidget):
         widget = self.currentWidget()
         if not isinstance(widget, FilePreviewPage):
             return
+        if not widget.has_unsaved_text() and widget.has_unsaved_annotations():
+            # Ctrl+S on an edited alignment / annotations: same as the Save button.
+            widget.save_annotations_now()
+            self._sync_text_tool_actions()
+            return
         if widget.save_text():
             self._sync_text_tool_actions()
             parent = self.window()
@@ -3841,6 +3868,13 @@ class PreviewTabWidget(QTabWidget):
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Unsaved Changes")
         box.setText(f'Save changes to "{page.path.name}"?')
+        if page.has_unsaved_msa_edits():
+            box.setInformativeText(
+                "Your alignment edits are not in the file yet. "
+                "If you don't save, they are lost."
+            )
+        else:
+            box.setInformativeText("If you don't save, your changes are lost.")
         box.setStandardButtons(
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
@@ -3868,6 +3902,56 @@ class PreviewTabWidget(QTabWidget):
             if annot_dirty:
                 page.discard_annotation_changes()
             self._sync_text_tool_actions()
+            return True
+        return False
+
+    def confirm_save_before_split(self, page: "FilePreviewPage") -> bool:
+        """Unsaved annotations before Split View: Save / Split Without Saving / Cancel.
+
+        True to open the split. "Split Without Saving" is remembered for the page
+        until its changes are saved or discarded, so toggling Split View does not
+        ask again for the same edits.
+        """
+        text_dirty = page.has_unsaved_text()
+        annot_dirty = page.has_unsaved_annotations()
+        if not (text_dirty or annot_dirty):
+            page._split_without_saving_ok = False
+            return True
+        if getattr(page, "_split_without_saving_ok", False):
+            return True
+        if page.has_unsaved_msa_edits():
+            what = "alignment edits"
+        elif annot_dirty and text_dirty:
+            what = "annotation and text changes"
+        elif annot_dirty:
+            what = "annotation changes"
+        else:
+            what = "text changes"
+        box = QMessageBox(self.window())
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Split View")
+        box.setText(f'Save {what} to "{page.path.name}" first?')
+        box.setInformativeText(
+            "Each side of Split View opens its own copy of the file. Saving first "
+            "keeps both sides in step. Without saving, your changes stay unsaved here "
+            "and you can save them after you close Split View."
+        )
+        save = box.addButton("Save and Split", QMessageBox.ButtonRole.AcceptRole)
+        skip = box.addButton("Split Without Saving", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save)
+        box.setEscapeButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save:
+            if text_dirty and not page.save_text():
+                return False
+            if annot_dirty and not page.save_annotations_now():
+                return False
+            self._sync_text_tool_actions()
+            return True
+        if clicked is skip:
+            page._split_without_saving_ok = True
             return True
         return False
 
@@ -3913,14 +3997,27 @@ class PreviewTabWidget(QTabWidget):
             split.show()
 
     def _set_split_action_checked(self, checked: bool) -> None:
+        # Also runs from a split's destroyed signal while windows tear down:
+        # skip any control whose C++ object is already gone.
+        if not _qobject_alive(self):
+            return
         for bar in (self._zoom_bar, self._annotation_zoom_bar):
-            if bar is not None and hasattr(bar, "set_split_checked"):
-                bar.set_split_checked(checked)
+            if bar is not None and _qobject_alive(bar) and hasattr(bar, "set_split_checked"):
+                try:
+                    bar.set_split_checked(checked)
+                except RuntimeError:
+                    pass
         header = self._header_bar
-        if header is not None and hasattr(header, "set_split_active"):
-            header.set_split_active(bool(checked))
+        if header is not None and _qobject_alive(header) and hasattr(header, "set_split_active"):
+            try:
+                header.set_split_active(bool(checked))
+            except RuntimeError:
+                pass
         # Actions lives only on the Preview dock title bar (not inside panes).
-        self._ensure_title_bar_actions_visible(for_split=bool(checked))
+        try:
+            self._ensure_title_bar_actions_visible(for_split=bool(checked))
+        except RuntimeError:
+            pass
         # Dock title stays "Preview" whether split is on or off.
         self._set_preview_dock_title("Preview")
 
@@ -3981,8 +4078,14 @@ class PreviewTabWidget(QTabWidget):
         tab = widget.current_fasta_tab_index()
         return self.open_split_with_tabs(tab, tab)
 
-    def open_split_with_tabs(self, left_tab: int, right_tab: int) -> bool:
-        """Ensure in-dock split with the given Text/Overview/Dotplot indices."""
+    def open_split_with_tabs(
+        self, left_tab: int, right_tab: int, *, ask_save: bool = True
+    ) -> bool:
+        """Ensure in-dock split with the given Text/Overview/Dotplot indices.
+
+        ``ask_save`` offers to save unsaved changes first (user-started splits);
+        automatic re-splits after a file opens pass False.
+        """
         if not getattr(self, "_allow_inline_split", True):
             return False
         widget = self.currentWidget()
@@ -3998,6 +4101,13 @@ class PreviewTabWidget(QTabWidget):
 
         left_idx = int(left_tab)
         right_idx = int(right_tab)
+        if (
+            ask_save
+            and not self.is_split_active()
+            and not self.confirm_save_before_split(widget)
+        ):
+            self._set_split_action_checked(False)
+            return False
         if self.is_split_active():
             split = self._inline_split
             assert isinstance(split, PreviewSplitWindow)
@@ -4056,6 +4166,8 @@ class PreviewTabWidget(QTabWidget):
             # Only restore single-pane UI when THIS split was still active.
             # Closing then re-opening split (Additional Tab) must not let the
             # old window's destroyed callback un-hide the new split.
+            if not _qobject_alive(self):
+                return
             if getattr(self, "_inline_split", None) is not window:
                 return
             self._inline_split = None
@@ -4172,11 +4284,30 @@ class PreviewTabWidget(QTabWidget):
         enabled, left, right = pref
         if not enabled:
             return
-        self.open_split_with_tabs(left, right)
+        self.open_split_with_tabs(left, right, ask_save=False)
         self.keep_split_chrome_hidden()
         self._sync_tab_bar_visible()
 
-    def _close_inline_split(self, *, clear_preference: bool = True) -> None:
+    def confirm_close_split_views(self) -> bool:
+        """Unsaved edits made inside Split View or Duplicate windows: ask per file."""
+        views = [getattr(self, "_inline_split", None)]
+        views.extend(getattr(self, "_duplicate_windows", []) or [])
+        for view in views:
+            if view is None or not _qobject_alive(view):
+                continue
+            confirm = getattr(view, "confirm_close", None)
+            if callable(confirm) and not confirm():
+                return False
+        return True
+
+    def _close_inline_split(self, *, clear_preference: bool = True) -> bool:
+        """Close Split View. False when the user cancelled at a Save prompt."""
+        split = getattr(self, "_inline_split", None)
+        if split is not None and _qobject_alive(split):
+            confirm = getattr(split, "confirm_close", None)
+            if callable(confirm) and not confirm():
+                self._set_split_action_checked(True)
+                return False
         if clear_preference and self.is_split_active():
             # User turned Split off → do not auto-split the next MSA/single file.
             self._remember_current_split(enabled=False)
@@ -4195,6 +4326,7 @@ class PreviewTabWidget(QTabWidget):
             self._sync_header_from_current_page()
             self._sync_tab_bar_visible()
             self._emit_current_path_changed()
+        return True
 
     def _show_floating_preview_window(self, win: QWidget) -> bool:
         """Track, show, and raise a Duplicate / Split preview window."""
@@ -4236,7 +4368,7 @@ class PreviewTabWidget(QTabWidget):
         if layout is None:
             return
         left, right = layout
-        self.open_split_with_tabs(int(left), int(right))
+        self.open_split_with_tabs(int(left), int(right), ask_save=False)
         self.keep_split_chrome_hidden()
         self._sync_tab_bar_visible()
 
@@ -4280,12 +4412,14 @@ class PreviewTabWidget(QTabWidget):
         restore_split: tuple[int, int] | None = None
         if not replace and self.is_split_active():
             restore_split = self._split_layout_snapshot()
-            self._close_inline_split(clear_preference=False)
+            if not self._close_inline_split(clear_preference=False):
+                return False
         elif replace and self.is_split_active() and not self._should_keep_inline_split_for_path(
             resolved
         ):
             # PDF / other kind / other FASTA shape: leave split, keep prefs.
-            self._close_inline_split(clear_preference=False)
+            if not self._close_inline_split(clear_preference=False):
+                return False
 
         # While split (replace path), keep each pane's Text/Overview/Dotplot.
         split_fasta_tab = -1 if self.is_split_active() else fasta_tab
@@ -4372,7 +4506,8 @@ class PreviewTabWidget(QTabWidget):
         restore_split = None
         if self.is_split_active():
             restore_split = self._split_layout_snapshot()
-            self._close_inline_split(clear_preference=False)
+            if not self._close_inline_split(clear_preference=False):
+                return
         self._suppress_remembered_split = True
         try:
             for path in paths:
@@ -4429,7 +4564,8 @@ class PreviewTabWidget(QTabWidget):
         page would not be seen. Split stays remembered for files opened otherwise."""
         resolved = Path(path).expanduser().resolve()
         if self.is_split_active():
-            self._close_inline_split(clear_preference=False)
+            if not self._close_inline_split(clear_preference=False):
+                return False
         self._suppress_remembered_split = True
         try:
             if not self.open_file(resolved, replace=False):

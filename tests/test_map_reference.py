@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from repeatviewer.backends import map_reference as mr
-from repeatviewer.backends.sequence_features import SequenceFeature, sidecar_path
+from repeatviewer.backends.sequence_features import SequenceFeature
 from repeatviewer.job_options import (
     MAP_ENGINE_AUTO,
     MAP_ENGINE_HISAT2,
@@ -474,16 +474,41 @@ def test_minimap2_satellite_end_to_end(tmp_path):
     status_v3 = {x[0]: x[1] for x in reads["v3"]["lift"]}
     assert status_v3[motif_f] == mr.STATUS_LOST                # the 30-bp deletion
     assert [u[0] for u in data["unused"]] == ["junk"]
+    assert contig["consensus"] and contig["variants"]
+    # The .rvmap holds consensus / placements / unused / variants: no extra copies.
     for key in ("consensus", "mapped", "unused", "variants"):
-        assert (tmp_path / data["details"][key]).is_file(), key
-    mapped = (tmp_path / data["details"]["mapped"]).read_text()
-    assert ">v2_reversed " in mapped
-    mapped_sidecar = sidecar_path(tmp_path / data["details"]["mapped"])
-    assert mapped_sidecar.is_file()
-    consensus_sidecar = sidecar_path(tmp_path / data["details"]["consensus"])
-    assert "Motif_E" in consensus_sidecar.read_text(encoding="utf-8")
+        assert key not in data["details"], key
+    written = sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("variants.fa_"))
+    assert written == ["variants.fa_minimap.paf", "variants.fa_minimap.rvmap"]
     # Report is scratch-only; return value is the .rvmap after details cleanup.
     assert report == rvmap
+
+
+def test_minimap2_without_rvmap_leaves_only_the_alignment(tmp_path):
+    """Generate rvmap off: the run leaves just the PAF / SAM, no FASTA / TSV copies."""
+    ref, variants = _crosat(tmp_path)
+    opts = _minimap2_options(ref)
+    if opts is None:
+        pytest.skip("minimap2 not available")
+    opts.generate_rvmap = False
+    primary, files, _report = mr.run_mapping([variants], opts)
+    assert primary == tmp_path / "variants.fa_minimap.paf"
+    assert [p.name for p in files] == ["variants.fa_minimap.paf"]
+    written = sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("variants.fa_"))
+    assert written == ["variants.fa_minimap.paf"]
+
+
+def test_sorted_bam_finds_rvmap_and_retarget(tmp_path):
+    rvmap = tmp_path / "reads.fa_minimap.rvmap"
+    sam = tmp_path / "reads.fa_minimap.sam"
+    bam = tmp_path / "reads.fa_minimap.sorted.bam"
+    rvmap.write_text(json.dumps({"format": mr.RVMAP_FORMAT, "alignment": sam.name,
+                                 "details": {"raw": sam.name}, "contigs": []}))
+    bam.write_bytes(b"")
+    assert mr.find_rvmap_for_alignment(bam) == rvmap
+    mr.retarget_rvmap_alignment(rvmap, sam, bam)
+    data = mr.load_rvmap(rvmap)
+    assert data["alignment"] == bam.name and data["details"]["raw"] == bam.name
 
 
 def test_missing_reference_is_a_clear_error(tmp_path):

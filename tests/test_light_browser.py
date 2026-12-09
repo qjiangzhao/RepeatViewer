@@ -467,3 +467,30 @@ def test_panel_offers_coverage_banner_when_track_needs_cache(qapp):
     assert panel.reload_coverage_cache()
     assert not panel._banner.isVisible()
     panel.shutdown()
+
+
+def test_reference_banner_hidden_in_text_view(qapp, tmp_path, monkeypatch):
+    from repeatviewer.widgets import light_genome_browser as lgb
+
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    other, _s, _g, _ = _sample(other_dir, contig_prefix="scaffold_x")
+    _ref, sam, _gff, _ = _sample(tmp_path)
+    monkeypatch.setattr(lgb, "_load_project", lambda: _Project(other))
+    monkeypatch.setattr(lgb, "remembered_reference", lambda p: None)
+    monkeypatch.setattr(lgb, "_text_mode_kinds", lambda: {"alignment", "annotation"})
+    panel = lgb.LightGenomeBrowserPanel()
+    panel.resize(900, 500)
+    panel.show()
+    panel.load(sam)
+    assert _wait(qapp, lambda: panel._result is not None)
+    # Opened in Text: the reference does not matter, so no banner.
+    assert panel._view_key == "Text"
+    assert not panel._banner.isVisible()
+    # Browser: the warning comes back.
+    panel._set_view("Browser")
+    assert panel._banner.isVisible()
+    assert panel._banner_label.text() == "Please check if the reference genome is correct."
+    panel._set_view("Text")
+    assert not panel._banner.isVisible()
+    panel.shutdown()

@@ -30,7 +30,7 @@ def test_feat_button_toggles_all_tracks_and_cov_hidden(
     panel._rail.annotation_kinds_all_check.setChecked(False)
     panel._rail.annotation_kinds_all_check.setChecked(True)
     assert bar._coverage_btn.isHidden()
-    assert bar._annotations_btn.text() == "Feat"
+    assert bar._annotations_btn.accessibleName() == "Annotations"
     assert bar._annotations_btn.isChecked()
     shown_h = panel._bars.row_heights()[0]
 

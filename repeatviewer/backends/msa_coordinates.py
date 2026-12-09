@@ -59,11 +59,193 @@ def normalize_msa_divergence_threshold(value: float | int | None) -> float:
         return DEFAULT_MSA_DIVERGENCE_THRESHOLD
 
 
+class ColumnFrequencyTable(Sequence):
+    """Per-column residue frequencies backed by NumPy count arrays.
+
+    Behaves like the ``list[dict[str, float]]`` that
+    :func:`column_residue_frequencies` returns (``len``, indexing, iteration,
+    equality), but builds each column's dict only when it is first read, so a
+    1,000 x 470,000-column MSA does not create half a million dicts up front.
+    ``counts[k, col]`` is how often ``letters[k]`` (upper-case) occurs in the
+    column and ``totals[col]`` the number of non-gap residues.
+    """
+
+    def __init__(self, letters: list[str], counts, totals) -> None:
+        self.letters = list(letters)
+        self.counts = counts
+        self.totals = totals
+        self._slot_by_byte = None
+        self._cache: list[dict[str, float] | None] = [None] * int(len(totals))
+
+    def __len__(self) -> int:
+        return len(self._cache)
+
+    def _column(self, col: int) -> dict[str, float]:
+        hit = self._cache[col]
+        if hit is not None:
+            return hit
+        total = int(self.totals[col])
+        if total <= 0:
+            out: dict[str, float] = {}
+        else:
+            out = {}
+            for k, letter in enumerate(self.letters):
+                count = int(self.counts[k, col])
+                if count:
+                    out[letter] = count / total
+        self._cache[col] = out
+        return out
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self._column(i) for i in range(*index.indices(len(self)))]
+        i = int(index)
+        if i < 0:
+            i += len(self)
+        if not 0 <= i < len(self):
+            raise IndexError("column index out of range")
+        return self._column(i)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self._column(i)
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, (list, tuple, ColumnFrequencyTable)):
+            return len(self) == len(other) and all(
+                a == b for a, b in zip(self, other)
+            )
+        return NotImplemented
+
+    __hash__ = None  # mutable cache; equality is by value
+
+    def slot_by_byte(self):
+        """``int16[256]`` mapping an ASCII byte (either case) to its letter row, else -1."""
+        if self._slot_by_byte is None:
+            import numpy as np
+
+            lut = np.full(256, -1, dtype=np.int16)
+            for k, letter in enumerate(self.letters):
+                code = ord(letter)
+                lut[code] = k
+                lower = ord(letter.lower())
+                if lower < 256:
+                    lut[lower] = k
+            self._slot_by_byte = lut
+        return self._slot_by_byte
+
+    def frequencies_at(self, slots, cols):
+        """Vectorised ``freqs[col].get(letter, 0.0)`` (``slots`` from :meth:`slot_by_byte`)."""
+        import numpy as np
+
+        slots = np.asarray(slots)
+        cols = np.asarray(cols, dtype=np.intp)
+        out = np.zeros(cols.shape, dtype=np.float64)
+        if not len(self.letters):
+            return out
+        totals = self.totals[cols]
+        ok = (slots >= 0) & (totals > 0)
+        if ok.any():
+            counts = self.counts[slots[ok].astype(np.intp), cols[ok]]
+            # Same IEEE division as ``count / total`` on Python ints.
+            out[ok] = counts.astype(np.float64) / totals[ok].astype(np.float64)
+        return out
+
+
+def column_frequency_table(sequences: Sequence[str]) -> ColumnFrequencyTable | None:
+    """Fast NumPy column counts for ASCII MSAs (``None`` when not applicable)."""
+    if not sequences:
+        return None
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - numpy is a hard dependency
+        return None
+    width = len(sequences[0])
+    if any(len(s) != width for s in sequences):
+        raise ValueError("MSA rows must share one length")
+    if not all(s.isascii() for s in sequences):
+        return None
+    n_rows = len(sequences)
+    dtype = np.uint16 if n_rows < 65535 else np.uint32
+    upper = np.arange(256, dtype=np.uint8)
+    upper[ord("a") : ord("z") + 1] -= 32  # ASCII str.upper()
+
+    def _row_codes(s: str):
+        arr = np.frombuffer(s.encode("ascii"), dtype=np.uint8)
+        # Rows are usually upper-case already (the loader upper-cases them).
+        return arr if s.isupper() else upper[arr]
+
+    # Which bytes occur at all: ``translate`` deletes the known ones in C,
+    # so typical rows (only A/C/G/T/N/-) cost one fast pass each.
+    known = bytearray()
+    for s in sequences:
+        rest = s.encode("ascii").translate(None, bytes(known))
+        while rest:
+            known.append(rest[0])
+            rest = rest.translate(None, rest[:1])
+    codes = sorted(
+        {int(upper[c]) for c in known} - {ord("-"), ord(".")}
+    )
+    letters = [chr(c) for c in codes]
+
+    def _count(chunk) -> "np.ndarray":
+        part = np.zeros((len(codes), width), dtype=dtype)
+        for s in chunk:
+            arr = _row_codes(s)
+            for k, code in enumerate(codes):
+                part[k] += arr == code
+        return part
+
+    # NumPy releases the GIL in these loops, so a few threads help on big MSAs.
+    n_workers = 1
+    if n_rows * width >= 20_000_000:
+        import os
+
+        n_workers = max(1, min(4, os.cpu_count() or 1, n_rows))
+    if n_workers == 1 or not codes:
+        counts = _count(sequences)
+    else:
+        # Import the concrete submodule: on Python 3.15 a function-local
+        # ``from concurrent.futures import ThreadPoolExecutor`` can stay a
+        # non-callable ``lazy_import`` proxy (same as genome_tracks.py).
+        import concurrent.futures.thread as _cf_thread
+
+        step = -(-n_rows // n_workers)
+        chunks = [sequences[i : i + step] for i in range(0, n_rows, step)]
+        try:
+            with _cf_thread.ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                parts = list(pool.map(_count, chunks))
+        except (TypeError, RuntimeError):
+            parts = [_count(sequences)]  # threads unavailable: count serially
+        counts = parts[0]
+        for part in parts[1:]:
+            counts += part
+    totals = counts.sum(axis=0, dtype=np.int64) if codes else np.zeros(width, dtype=np.int64)
+    return ColumnFrequencyTable(letters, counts, totals)
+
+
 def column_residue_frequencies(sequences: list[str]) -> list[dict[str, float]]:
     """Per-column frequency of each non-gap residue (upper-case keys).
 
     Frequencies sum to 1.0 over non-gap letters. All-gap columns yield ``{}``.
     """
+    table = column_residue_frequencies_lazy(sequences)
+    return table if isinstance(table, list) else list(table)
+
+
+def column_residue_frequencies_lazy(sequences: list[str]):
+    """Like :func:`column_residue_frequencies`, but may return a lazy
+    :class:`ColumnFrequencyTable` (fast path for large ASCII alignments)."""
+    if not sequences:
+        return []
+    table = column_frequency_table(sequences)
+    if table is not None:
+        return table
+    return _column_residue_frequencies_legacy(sequences)
+
+
+def _column_residue_frequencies_legacy(sequences: list[str]) -> list[dict[str, float]]:
+    """Pure-Python reference implementation (non-ASCII input)."""
     if not sequences:
         return []
     width = len(sequences[0])

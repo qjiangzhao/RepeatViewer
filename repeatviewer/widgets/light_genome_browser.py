@@ -2723,6 +2723,7 @@ class LightGenomeBrowserPanel(QWidget):
         self._banner_close.clicked.connect(self._dismiss_banner)
         bl.addWidget(self._banner_close, 0, Qt.AlignmentFlag.AlignVCenter)
         self._banner_dismissed_text = ""
+        self._banner_wanted = False
         self._banner.hide()
 
         self._status = QLabel(self)
@@ -2828,7 +2829,7 @@ class LightGenomeBrowserPanel(QWidget):
         self._message.setText(f"Opening {path.name}…")
         self._browser_stack.setCurrentIndex(0)
         self._banner_dismissed_text = ""
-        self._banner.hide()
+        self._hide_banner()
         self._set_browser_status("")
         self._arm_load_progress(path)
         project = None if forced else _load_project()
@@ -2846,7 +2847,7 @@ class LightGenomeBrowserPanel(QWidget):
         self._sync_run_panel()
         self._set_mode(text=False, remember=False)
         self._banner_dismissed_text = ""
-        self._banner.hide()
+        self._hide_banner()
         self._set_browser_status("")
         self._message.setText(f"Cannot show {path.name} as a genome browser:\n\n{text}\n\n"
                               "Use Text to see the file.")
@@ -3344,7 +3345,7 @@ class LightGenomeBrowserPanel(QWidget):
         if self.path is None:
             return
         # Keep a reference-mismatch banner if it is already showing.
-        if self._banner.isVisible():
+        if self._banner_wanted:
             return
         self._show_coverage_banner()
 
@@ -3363,7 +3364,7 @@ class LightGenomeBrowserPanel(QWidget):
             pass
         self._banner_btn.clicked.connect(self._request_coverage_cache)
         self._banner_btn.show()
-        self._banner.show()
+        self._reveal_banner()
 
     def _request_coverage_cache(self) -> None:
         if self.path is not None:
@@ -3378,7 +3379,7 @@ class LightGenomeBrowserPanel(QWidget):
         ok = bool(reload())
         if ok:
             self.canvas.update()
-            self._banner.hide()
+            self._hide_banner()
             self._set_browser_status("Coverage cache loaded — overview bars available.")
         return ok
 
@@ -3395,26 +3396,26 @@ class LightGenomeBrowserPanel(QWidget):
             if self._reference_mismatch(res):
                 self._show_banner(self._REF_MISMATCH_MSG)
             else:
-                self._banner.hide()
+                self._hide_banner()
             return
         self._crumbs.set_genome("No reference", self._ref_menu)
         self._crumbs.genome.setToolTip("No reference FASTA: reads and features are drawn "
                                        "without reference bases.\nClick to choose one")
         if res.forced:
-            self._banner.hide()
+            self._hide_banner()
             return
         if self._reference_mismatch(res):
             self._show_banner(self._REF_MISMATCH_MSG)
         else:
-            self._banner.hide()
+            self._hide_banner()
 
     def _show_banner(self, text: str) -> None:
         message = str(text or "").strip()
         if not message:
-            self._banner.hide()
+            self._hide_banner()
             return
         if message == self._banner_dismissed_text:
-            self._banner.hide()
+            self._hide_banner()
             return
         self._banner_label.setText(message)
         self._banner_btn.setText("Choose Reference…")
@@ -3424,11 +3425,20 @@ class LightGenomeBrowserPanel(QWidget):
             pass
         self._banner_btn.clicked.connect(self._choose_reference_file)
         self._banner_btn.show()
-        self._banner.show()
+        self._reveal_banner()
+
+    def _reveal_banner(self) -> None:
+        """Show the banner, except in Text view (the reference does not matter there)."""
+        self._banner_wanted = True
+        self._banner.setVisible(self._view_key != "Text")
+
+    def _hide_banner(self) -> None:
+        self._banner_wanted = False
+        self._banner.hide()
 
     def _dismiss_banner(self) -> None:
         self._banner_dismissed_text = self._banner_label.text().strip()
-        self._banner.hide()
+        self._hide_banner()
 
     def _fill_ref_menu(self) -> None:
         m = self._ref_menu
@@ -3702,6 +3712,8 @@ class LightGenomeBrowserPanel(QWidget):
             _set_text_mode("alignment" if _is_alignment(self.path) else "annotation", text)
         for w in self._browser_tools:
             w.setEnabled(not text)
+        # The reference banner only matters for the graphical views.
+        self._banner.setVisible(self._banner_wanted and not text)
         if text:
             self._fill_text()
             self._stack.setCurrentIndex(1)
