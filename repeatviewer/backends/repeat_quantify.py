@@ -36,6 +36,7 @@ from Bio import SeqIO
 from repeatviewer.app_preferences import cache_dir
 from repeatviewer.backends.gui_functions import (
     blast_database_basename,
+    blast_short_paths,
     check_database,
     get_original_file_path,
 )
@@ -418,24 +419,26 @@ def quantify_library_blastn(
                 f"({db}). Check that makeblastdb is available."
             )
 
-    cmd = [
-        _blastn_executable(use_system_blast),
-        "-task", "blastn",
-        "-query", str(library_fasta),
-        "-db", db,
-        "-evalue", str(e_value),
-        "-word_size", str(int(word_size)),
-        "-num_threads", str(max(1, int(threads))),
-        "-dust", "no",
-        "-outfmt", f"6 {_BLAST_FIELDS}",
-        "-out", str(tab_path),
-    ]
-    if min_identity and min_identity > 0:
-        cmd.extend(["-perc_identity", str(float(min_identity))])
-    if min_coverage and min_coverage > 0:
-        cmd.extend(["-qcov_hsp_perc", str(float(min_coverage))])
-    # Cancellable runner so Stop actually terminates BLASTn on big inputs.
-    run_subprocess_with_cancel(cmd, cancel=cancel, check=True)
+    # Long Windows paths: BLAST writes a short temp file, moved to tab_path after.
+    with blast_short_paths(library_fasta, tab_path) as (query_arg, out_arg):
+        cmd = [
+            _blastn_executable(use_system_blast),
+            "-task", "blastn",
+            "-query", query_arg,
+            "-db", db,
+            "-evalue", str(e_value),
+            "-word_size", str(int(word_size)),
+            "-num_threads", str(max(1, int(threads))),
+            "-dust", "no",
+            "-outfmt", f"6 {_BLAST_FIELDS}",
+            "-out", out_arg,
+        ]
+        if min_identity and min_identity > 0:
+            cmd.extend(["-perc_identity", str(float(min_identity))])
+        if min_coverage and min_coverage > 0:
+            cmd.extend(["-qcov_hsp_perc", str(float(min_coverage))])
+        # Cancellable runner so Stop actually terminates BLASTn on big inputs.
+        run_subprocess_with_cancel(cmd, cancel=cancel, check=True)
 
     target_length = _fasta_total_length(target_fasta)
     result = QuantifyResult(

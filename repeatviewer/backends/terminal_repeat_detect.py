@@ -14,6 +14,8 @@ import pandas as pd
 from Bio import SeqIO
 
 from repeatviewer.backends.gui_functions import (
+    _python_io_path,
+    blast_short_paths,
     check_cmd_in_path,
     get_original_file_path,
 )
@@ -484,34 +486,36 @@ def _run_cancellable_self_blastn(
     blast_header = work_dir / local_blast_table_basename(fasta_path.name, "blastn")
     blastn = _blastn_executable(blast_dir, os_type, use_system_blast=use_system_blast)
     effective_ws = max(MIN_TERMINAL_REPEAT_WORD_SIZE, int(word_size))
-    cmd = [
-        blastn,
-        "-query",
-        str(fasta_path),
-        # No database: ``-subject`` aligns the sequence against itself directly.
-        *(["-db", database_path] if database_path else ["-subject", str(fasta_path)]),
-        "-max_target_seqs",
-        "10000",
-        "-outfmt",
-        "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send sstrand evalue bitscore",
-        "-evalue",
-        "0.05",
-        "-out",
-        str(blast_raw),
-        # blastn ignores (and warns about) -num_threads with -subject.
-        *(["-num_threads", str(max(1, int(num_threads)))] if database_path else []),
-        "-word_size",
-        str(effective_ws),
-        "-gapopen",
-        "5",
-        "-gapextend",
-        "2",
-        "-reward",
-        "2",
-        "-penalty",
-        "-3",
-    ]
-    run_subprocess_with_cancel(cmd, cancel=cancel)
+    # Long Windows paths: BLAST runs on short temp names, output moved back.
+    with blast_short_paths(fasta_path, blast_raw) as (query_arg, out_arg):
+        cmd = [
+            blastn,
+            "-query",
+            query_arg,
+            # No database: ``-subject`` aligns the sequence against itself directly.
+            *(["-db", database_path] if database_path else ["-subject", query_arg]),
+            "-max_target_seqs",
+            "10000",
+            "-outfmt",
+            "6 qseqid sseqid pident length mismatch gapopen qstart qend sstart send sstrand evalue bitscore",
+            "-evalue",
+            "0.05",
+            "-out",
+            out_arg,
+            # blastn ignores (and warns about) -num_threads with -subject.
+            *(["-num_threads", str(max(1, int(num_threads)))] if database_path else []),
+            "-word_size",
+            str(effective_ws),
+            "-gapopen",
+            "5",
+            "-gapextend",
+            "2",
+            "-reward",
+            "2",
+            "-penalty",
+            "-3",
+        ]
+        run_subprocess_with_cancel(cmd, cancel=cancel)
     check_cancelled(cancel)
     header = [
         "qseqid",
@@ -528,16 +532,21 @@ def _run_cancellable_self_blastn(
         "evalue",
         "bitscore",
     ]
+    blast_raw = Path(_python_io_path(str(blast_raw)))
     if not blast_raw.is_file() or blast_raw.stat().st_size == 0:
-        pd.DataFrame(columns=header).to_csv(blast_header, sep="\t", index=False)
+        pd.DataFrame(columns=header).to_csv(
+            _python_io_path(str(blast_header)), sep="\t", index=False
+        )
         try:
             blast_raw.unlink(missing_ok=True)
         except OSError:
             pass
         return blast_header
 
-    df = pd.read_csv(blast_raw, delimiter="\t", header=None, names=header)
-    df.to_csv(blast_header, sep="\t", index=False)
+    df = pd.read_csv(
+        blast_raw, delimiter="\t", header=None, names=header
+    )
+    df.to_csv(_python_io_path(str(blast_header)), sep="\t", index=False)
     try:
         blast_raw.unlink()
     except OSError:
