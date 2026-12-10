@@ -1,3 +1,5 @@
+import contextlib
+import functools
 import logging
 import os
 import random
@@ -85,6 +87,59 @@ def _blast_path_has_unsafe_chars(path: str) -> bool:
     tokenization are treated as unsafe.
     """
     return any(ch in path for ch in _BLAST_UNSAFE_PATH_CHARS)
+
+
+# Bundled NCBI BLAST+ .exe files are not long-path aware: an argv path longer
+# than MAX_PATH (260) fails with ``Argument "out". File is not accessible`` even
+# when Windows long paths are enabled. Keep a margin below 260.
+_IS_WINDOWS = sys.platform == "win32"
+_WINDOWS_BLAST_PATH_LIMIT = 240
+
+
+def _blast_path_too_long(path: str | os.PathLike) -> bool:
+    """True when BLAST on Windows cannot open ``path`` because it is too long."""
+    return _IS_WINDOWS and len(os.path.abspath(str(path))) > _WINDOWS_BLAST_PATH_LIMIT
+
+
+def _python_io_path(path: str) -> str:
+    """Path Python itself can open on Windows even past MAX_PATH (``\\\\?\\`` form)."""
+    if os.name != "nt":
+        return path
+    full = os.path.abspath(path)
+    if len(full) < _WINDOWS_BLAST_PATH_LIMIT or full.startswith("\\\\?\\"):
+        return path
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
+
+@contextlib.contextmanager
+def blast_short_paths(query_path, out_path):
+    """Yield ``(query, out)`` paths a BLAST .exe can open on Windows.
+
+    Normally yields the paths unchanged. When either is too long, BLAST runs in
+    a short temp folder (``%TEMP%\\rvb_*``) and the output is moved to
+    ``out_path`` afterwards, so callers still get their usual file.
+    """
+    query_path = str(query_path)
+    out_path = str(out_path)
+    if not (_blast_path_too_long(query_path) or _blast_path_too_long(out_path)):
+        yield query_path, out_path
+        return
+    scratch = tempfile.mkdtemp(prefix="rvb_")
+    try:
+        query_arg = query_path
+        if _blast_path_too_long(query_path):
+            query_arg = os.path.join(scratch, "query.fa")
+            shutil.copyfile(_python_io_path(query_path), query_arg)
+        out_arg = out_path
+        if _blast_path_too_long(out_path):
+            out_arg = os.path.join(scratch, "out.b")
+        yield query_arg, out_arg
+        if out_arg != out_path and os.path.isfile(out_arg):
+            shutil.move(out_arg, _python_io_path(out_path))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _blast_safe_fasta_for_makeblastdb(genome_file: str) -> tuple[str, str | None]:
@@ -283,7 +338,7 @@ def check_database(
         return database_path
 
 
-def blast(
+def _blast(
     input_file,
     blast_database,
     blast_out_dir,
@@ -303,6 +358,7 @@ def blast(
     output_label=None,
     cancel=None,
     progress: Callable[[int, int, str], None] | None = None,
+    _scratch_dirs: list[str] | None = None,
 ):
     from repeatviewer.job_options import normalize_blast_evalue
 
@@ -338,6 +394,28 @@ def blast(
     blast_out_file_header = os.path.join(
         blast_out_dir, f'{base_name}{label_suffix}_{output_tag}.txt'
     )
+
+    # Windows: when the raw ``-out`` (or the query) path is too long for the
+    # BLAST .exe, BLAST works in a short temp folder (e.g. ``%TEMP%\\rvb_x1y2``).
+    # Final outputs are still written under their normal names and folders.
+    raw_out_file = blast_out_file
+    blast_cwd = blast_run_out_dir
+    if _blast_path_too_long(blast_out_file) or _blast_path_too_long(query_path):
+        scratch_dir = tempfile.mkdtemp(prefix="rvb_")
+        if _scratch_dirs is not None:
+            _scratch_dirs.append(scratch_dir)
+        blast_cwd = scratch_dir
+        raw_out_file = os.path.join(scratch_dir, "out.b")
+        if _blast_path_too_long(query_path):
+            short_query = os.path.join(scratch_dir, "query.fa")
+            shutil.copyfile(_python_io_path(query_path), short_query)
+            query_path = short_query
+        logging.info(
+            "BLAST output path is too long for Windows; running in %s and "
+            "writing results to %s",
+            scratch_dir,
+            blast_out_file_header,
+        )
 
     # Use the requested system executable when enabled, otherwise the bundled copy.
     if use_system_blast and check_cmd_in_path(program):
@@ -410,7 +488,7 @@ def blast(
             _build_blast_cmd(query, out_path),
             tool=program,
             inputs=[input_file, blast_database],
-            cwd=blast_run_out_dir,
+            cwd=blast_cwd,
             check=True,
             output_path=out_path,
             cancel=cancel,
@@ -426,7 +504,7 @@ def blast(
             single_seq_phases = True
             emit_phase(progress, 0, BLAST_PHASES, f"{base_name}: preparing BLAST…")
             emit_phase(progress, 1, BLAST_PHASES, f"{base_name}: running BLAST…")
-            _run_blast_query(query_path, blast_out_file)
+            _run_blast_query(query_path, raw_out_file)
             emit_phase(
                 progress, 2, BLAST_PHASES, f"{base_name}: writing BLAST outputs…"
             )
@@ -454,13 +532,13 @@ def blast(
                         total_seq,
                         f"{base_name}: sequence {index + 1}/{total_seq} ({rid})",
                     )
-                with open(blast_out_file, "wb") as merged:
+                with open(raw_out_file, "wb") as merged:
                     for partial_path in partials:
                         with open(partial_path, "rb") as handle:
                             shutil.copyfileobj(handle, merged)
                 if not partials:
                     # Keep an empty file so downstream empty-hit handling is unchanged.
-                    open(blast_out_file, "wb").close()
+                    open(raw_out_file, "wb").close()
 
     except FileNotFoundError:
         logging.error(
@@ -487,17 +565,17 @@ def blast(
                 pass
 
     # Check if the blast hit number is 0
-    if os.path.isfile(blast_out_file) and os.path.getsize(blast_out_file) == 0:
+    if os.path.isfile(raw_out_file) and os.path.getsize(raw_out_file) == 0:
         # Zero hits: the empty raw ``*_no_header.b`` is scratch, never a result.
         # Leaving it behind showed up as a stray ``.b`` file next to the query.
         try:
-            os.remove(blast_out_file)
+            os.remove(raw_out_file)
         except OSError:
             pass
         return ('blast_n_zero' if program == 'blastn' else 'blastp_zero_hits'), False
 
-    if not os.path.isfile(blast_out_file):
-        logging.error(f"BLAST produced no output file: {blast_out_file}")
+    if not os.path.isfile(raw_out_file):
+        logging.error(f"BLAST produced no output file: {raw_out_file}")
         return ('blastn_got_error' if program == 'blastn' else 'blastp_got_error'), False
 
     def _finish_single_seq_phases() -> None:
@@ -533,31 +611,35 @@ def blast(
             ]
             blast_out_teaid_file = f"{blast_out_file}_TEAid.b"
             blast_data_teaid_df = pd.read_csv(
-                blast_out_file, delimiter="\t", header=None, names=col_n
+                raw_out_file, delimiter="\t", header=None, names=col_n
             )
-            blast_data_teaid_df.to_csv(blast_out_teaid_file, sep=",", index=False)
+            blast_data_teaid_df.to_csv(
+                _python_io_path(blast_out_teaid_file), sep=",", index=False
+            )
             try:
-                os.remove(blast_out_file)
+                os.remove(raw_out_file)
             except OSError:
                 pass
             _finish_single_seq_phases()
             return blast_out_teaid_file, False
 
         blast_out_file_df = pd.read_csv(
-            blast_out_file, delimiter="\t", header=None, names=header
+            raw_out_file, delimiter="\t", header=None, names=header
         )
-        blast_out_file_df.to_csv(blast_out_file_header, sep="\t", index=False)
+        blast_out_file_df.to_csv(
+            _python_io_path(blast_out_file_header), sep="\t", index=False
+        )
         if program in ("blastp", "blastx"):
             # Protein hits: no strand/BED, just the tabular text output.
             try:
-                os.remove(blast_out_file)
+                os.remove(raw_out_file)
             except OSError:
                 pass
             _finish_single_seq_phases()
             return False, blast_out_file_header
 
         blast_out_bed_file = f'{blast_out_file}.bed'
-        blast_data_bed_df = pd.read_csv(blast_out_file, delimiter='\t', header=None)
+        blast_data_bed_df = pd.read_csv(raw_out_file, delimiter='\t', header=None)
 
         # Define a function to determine the strand and adjust columns accordingly
         def process_row(row):
@@ -578,11 +660,11 @@ def blast(
 
         # Save bed file
         blast_data_bed_df_processed_unique.to_csv(
-            blast_out_bed_file, sep='\t', index=False, header=False
+            _python_io_path(blast_out_bed_file), sep='\t', index=False, header=False
         )
 
         try:
-            os.remove(blast_out_file)
+            os.remove(raw_out_file)
         except OSError:
             pass
         _finish_single_seq_phases()
@@ -593,6 +675,17 @@ def blast(
             f'An error occurred while processing BLAST output files:\n{traceback.format_exc()}'
         )
         return False, False
+
+
+@functools.wraps(_blast)
+def blast(*args, **kwargs):
+    """Run local BLAST; see :func:`_blast`. Cleans up any short-path scratch folder."""
+    scratch_dirs: list[str] = []
+    try:
+        return _blast(*args, _scratch_dirs=scratch_dirs, **kwargs)
+    finally:
+        for scratch in scratch_dirs:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def select_top_longest_lines(lines, n):
