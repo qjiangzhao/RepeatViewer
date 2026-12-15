@@ -4,6 +4,13 @@ All notable changes to RepeatViewer. Versions follow
 [semantic versioning](https://semver.org/). Prebuilt packages for each version
 are on the [Releases](https://github.com/qjiangzhao/RepeatViewer/releases) page.
 
+## [Unreleased]
+
+### Changed
+
+- The Sanger view no longer shades the low-quality ends; the good region is still
+  given in the summary line.
+
 ## [1.3.0] - Unreleased
 
 ### New

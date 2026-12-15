@@ -2,7 +2,7 @@
 
 ``ChromatogramView`` draws the four fluorescence traces with the base calls,
 their positions and a Phred quality bar for every base. Low-quality bases are
-marked and the ends outside the good region (Mott trimming) are shaded.
+marked; the good region (Mott trimming) is reported in the summary.
 ``SangerTracePanel`` is the Preview page: toolbar, summary, the chromatogram
 and saving the read as FASTA or FASTQ.
 """
@@ -123,7 +123,6 @@ class ChromatogramView(QWidget):
         self._x_scale = _OPEN_X_SCALE
         self._offset = 0.0
         self._y_gain = 1.0
-        self._shade_ends = True
         self._clear = (0, 0)
         self._full_height = 1
         self._sel: tuple[int, int] | None = None
@@ -228,10 +227,6 @@ class ChromatogramView(QWidget):
 
     def set_y_gain(self, gain: float) -> None:
         self._y_gain = max(0.1, min(20.0, float(gain)))
-        self.update()
-
-    def set_shade_ends(self, on: bool) -> None:
-        self._shade_ends = bool(on)
         self.update()
 
     def selection(self) -> tuple[int, int] | None:
@@ -426,18 +421,6 @@ class ChromatogramView(QWidget):
                        "Open the .ab1 or .scf file of the same read to see the chromatogram.")
             p.restore()
 
-        if self._shade_ends:
-            shade = QColor(128, 128, 128, 70 if not dark else 90)
-            cs, ce = self._clear
-            if ce <= cs:
-                p.fillRect(QRectF(x0, 0, x1 - x0, h), shade)
-            else:
-                left_edge = self._base_span(cs)[0]
-                right_edge = self._base_span(ce - 1)[1]
-                if left_edge > x0:
-                    p.fillRect(QRectF(x0, 0, left_edge - x0, h), shade)
-                if right_edge < x1:
-                    p.fillRect(QRectF(right_edge, 0, x1 - right_edge, h), shade)
         p.end()
 
     def _paint_reference_row(self, p: QPainter, first: int, last: int, y: float,
@@ -697,9 +680,6 @@ class SangerTracePanel(QWidget):
         self.revcomp_box = QCheckBox("Reverse complement", bar)
         self.revcomp_box.setToolTip("Show the read from the other strand, e.g. for a reverse primer")
         bl.addWidget(self.revcomp_box)
-        self.shade_box = QCheckBox("Shade low-quality ends", bar)
-        self.shade_box.setChecked(True)
-        bl.addWidget(self.shade_box)
         bl.addSpacing(6)
         self.find_edit = QLineEdit(bar)
         self.find_edit.setPlaceholderText("Find bases…")
@@ -800,7 +780,6 @@ class SangerTracePanel(QWidget):
         self.view.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.fit_button.clicked.connect(self.fit_read)
         self.revcomp_box.toggled.connect(self._apply_orientation)
-        self.shade_box.toggled.connect(self.view.set_shade_ends)
         self.find_edit.returnPressed.connect(self.find_next)
         self.find_edit.textChanged.connect(self._reset_find)
         self.view.selectionChanged.connect(self._on_selection)
