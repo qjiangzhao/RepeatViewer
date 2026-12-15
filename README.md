@@ -33,48 +33,51 @@ RepeatViewer is developed by Jiangzhao Qian and [Abdullah EI-nagish](https://git
 
 ## Installation
 
+There are two ways to get RepeatViewer:
+
+- **Prebuilt packages** (recommended): download, unpack and start. No Python needed.
+- **Install from source**: install the latest code from the
+  [GitHub repository](https://github.com/qjiangzhao/RepeatViewer) with Python and pip.
+  Use this to develop RepeatViewer, or to get fixes before the next release.
+
 ### Prebuilt packages
 
-Choose according to your platform. Links below point to **v1.2.0** from [Releases](https://github.com/qjiangzhao/RepeatViewer/releases) page.
+Download the package for your system from the
+[latest release](https://github.com/qjiangzhao/RepeatViewer/releases/latest).
+The links below are for **v1.3.0**; older versions are on the
+[Releases](https://github.com/qjiangzhao/RepeatViewer/releases) page.
 
 | Platform | Download |
 |----------|----------|
-| **macOS** (Apple Silicon) | [RepeatViewer-1.2.0-macos-arm64.dmg](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.2.0/RepeatViewer-1.2.0-macos-arm64.dmg) |
-| **macOS** (Intel) | [RepeatViewer-1.2.0-macos-x86_64.dmg](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.2.0/RepeatViewer-1.2.0-macos-x86_64.dmg) |
-| **Windows** (64-bit) | [RepeatViewer-1.2.0-windows-x64.zip](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.2.0/RepeatViewer-1.2.0-windows-x64.zip) |
-| **Linux** (x86_64) | [RepeatViewer-1.2.0-linux-x86_64.tar.gz](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.2.0/RepeatViewer-1.2.0-linux-x86_64.tar.gz) |
+| **macOS** (Apple Silicon) | [RepeatViewer-1.3.0-macos-arm64.dmg](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.3.0/RepeatViewer-1.3.0-macos-arm64.dmg) |
+| **macOS** (Intel) | [RepeatViewer-1.3.0-macos-x86_64.dmg](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.3.0/RepeatViewer-1.3.0-macos-x86_64.dmg) |
+| **Windows** (64-bit) | [RepeatViewer-1.3.0-windows-x64.zip](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.3.0/RepeatViewer-1.3.0-windows-x64.zip) |
+| **Linux** (x86_64) | [RepeatViewer-1.3.0-linux-x86_64.tar.gz](https://github.com/qjiangzhao/RepeatViewer/releases/download/v1.3.0/RepeatViewer-1.3.0-linux-x86_64.tar.gz) |
 
 - **macOS:** open the `.dmg`, drag RepeatViewer to Applications, then launch it.
 - **Windows:** unzip the archive and run `RepeatViewer.exe` (or the app shortcut inside).
 - **Linux:** unpack the `.tar.gz` and run the `RepeatViewer` binary from the extracted folder.
+  The build runs on glibc 2.28 or newer (RHEL/Rocky 8+, Ubuntu 20.04+, Debian 11+).
+
+The packages are built for all three systems by
+[GitHub Actions](https://github.com/qjiangzhao/RepeatViewer/actions/workflows/build.yml)
+from the release tag. See [CHANGELOG.md](CHANGELOG.md) for what is new in each version.
 
 ---
 
 ### Install from source
 
-**Requirements:** Python **3.10 or later** (only for this path).
+**Requirements:** Python **3.10 or later** and [git](https://git-scm.com/downloads).
 
-Use this when you want to develop RepeatViewer or prefer a conda/pip install.
-Get the source from Releases (**Source code** zip/tar.gz) or clone the repo, then
-follow the platform steps below.
+Source installs come from the GitHub repository
+([github.com/qjiangzhao/RepeatViewer](https://github.com/qjiangzhao/RepeatViewer)),
+so you get the latest code on the `main` branch. Please do not use the
+**Source code** archives attached to a release: they are snapshots for archiving
+(for example on Zenodo) and do not receive fixes.
 
 #### macOS and Linux
 
-**1. Get the source (pick one)**
-
-**Option A — Download from Releases**
-
-1. Open [github.com/qjiangzhao/RepeatViewer/releases](https://github.com/qjiangzhao/RepeatViewer/releases)
-2. Open the latest release (for example **v1.2.0**)
-3. Under **Assets**, download **Source code (zip)** or **Source code (tar.gz)**
-4. Unpack the archive and open a Terminal in that folder
-
-```bash
-# Example after downloading Source code (zip) for v1.2.0:
-cd ~/Downloads/RepeatViewer-v1.2.0   # folder name matches the release tag
-```
-
-**Option B — Clone with git**
+**1. Clone the repository**
 
 ```bash
 git clone https://github.com/qjiangzhao/RepeatViewer.git
@@ -88,7 +91,7 @@ cd RepeatViewer
 conda create -n repeatviewer "python>=3.10" -y
 conda activate repeatviewer
 
-# Install RepeatViewer from the unpacked / cloned source
+# Install RepeatViewer from the cloned repository
 pip install -e .
 ```
 
@@ -98,7 +101,23 @@ pip install -e .
 conda activate repeatviewer
 repeatviewer
 ```
-Or from the repository root: `python RepeatViewer.py`.
+
+`python -m repeatviewer` works too.
+
+**Update** to the latest code later:
+
+```bash
+cd RepeatViewer
+git pull
+pip install -e .
+```
+
+If you do not need a copy of the code, pip can install straight from GitHub
+instead of steps 1 and 2 (inside the activated environment):
+
+```bash
+pip install "git+https://github.com/qjiangzhao/RepeatViewer.git"
+```
 
 **Optional RepeatMasker and FastGA** (only if you need those features, e.g.
 Repeat Quantify or FastGA alignment):
@@ -128,32 +147,31 @@ Place the source in a user-writable folder such as `Documents`, not under
   Other Pythons on the same computer (from Rtools, MSYS2, Git for Windows, Cygwin) do not work:
   they create environments without a `Scripts` folder, and PySide6 cannot be installed in them.
   The steps below use the `py` launcher, which always picks a python.org Python.
+- [Git for Windows](https://git-scm.com/download/win), or from PowerShell:
+  ```powershell
+  winget install -e --id Git.Git
+  ```
 - Microsoft Visual Studio Build Tools with the C++ workload are required to install orfipy, which is used as a dependency by this repository.
   The required build tools can be installed from a PowerShell terminal using:
   ```powershell
   winget install -e --id Microsoft.VisualStudio.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
   ```
 
-**2. Download the source from Releases**
+Open a new PowerShell window after installing these, so it finds `git` and `py`.
 
-1. Open [github.com/qjiangzhao/RepeatViewer/releases](https://github.com/qjiangzhao/RepeatViewer/releases)
-2. Open the latest release
-3. Under **Assets**, download **Source code (zip)**
-4. Unzip the archive (e.g. to `Documents`). You should get a folder such as
-   `RepeatViewer-v1.2.0` (the name matches the release tag)
-
-Alternatively, from the repo home page use the green **Code** → **Download ZIP**
-button (folder name will look like `RepeatViewer-main`).
-
-**3. Open PowerShell in that folder**
-
-Adjust the path if you unzipped somewhere else:
+**2. Clone the repository**
 
 ```powershell
-cd $HOME\Documents\RepeatViewer-v1.2.0
+cd $HOME\Documents
+git clone https://github.com/qjiangzhao/RepeatViewer.git
+cd RepeatViewer
 ```
 
-Confirm you are in the right place (`RepeatViewer.py` and a `repeatviewer` folder should be listed):
+No git? On the [repository page](https://github.com/qjiangzhao/RepeatViewer) use the
+green **Code** → **Download ZIP** button, unzip it to `Documents`, and
+`cd $HOME\Documents\RepeatViewer-main` instead. You then download a new ZIP to update.
+
+Confirm you are in the right place (a `repeatviewer` folder and `pyproject.toml` should be listed):
 
 ```powershell
 dir
@@ -167,7 +185,7 @@ py -0p
 
 If the command is not found or the list is empty, install Python from python.org first (step 1).
 
-**4. Create a virtual environment and install with pip**
+**3. Create a virtual environment and install with pip**
 
 Always create a **virtual environment** first. It is the same idea as a named
 conda env (`conda create -n ...`): an isolated place for packages. With venv, that
@@ -203,7 +221,7 @@ Install RepeatViewer:
 **Run**:
 
 ```powershell
-.\.venv\Scripts\python.exe RepeatViewer.py
+.\.venv\Scripts\python.exe -m repeatviewer
 ```
 
 These commands call the environment's Python directly, so no activation is needed.
@@ -221,9 +239,17 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ```
 
 Each new PowerShell session starts in your home folder: `cd` into the RepeatViewer folder again
-(step 3), then run or activate as above.
+(step 2), then run or activate as above.
 
-**5. Optional — WSL2 + conda for RepeatMasker and FastGA**
+**Update** to the latest code later, from the RepeatViewer folder:
+
+```powershell
+git pull
+.\.venv\Scripts\python.exe -m pip install -e .
+```
+
+**4. Optional — WSL2 + conda for RepeatMasker and FastGA**
+
 
 This step is **optional**. Core RepeatViewer features (browse, annotate, BLAST,
 align with bundled tools, most plots) work without it. Install WSL2 only if you
@@ -299,8 +325,8 @@ If you use RepeatViewer, please cite:
 
 ```
 RepeatViewer/
-  RepeatViewer.py          # entry script
-  repeatviewer/
+  repeatviewer/            # the app (start with `repeatviewer` or `python -m repeatviewer`)
+    cli.py                 # command-line entry point
     main_window.py         # browser UI, menus, job runner
     project.py             # genome, pan-genome, database settings
     backends/              # analysis engines (BLAST, TE-Aid, Flexidot, …)
@@ -308,7 +334,8 @@ RepeatViewer/
     widgets/               # folder tree, file table, preview tabs
     plugins/               # plugin API
   docs/                    # user manual
-  packaging/               # optional native package build scripts
+  packaging/               # native package build scripts (used by GitHub Actions)
+  .github/workflows/       # builds for Windows, macOS and Linux
   examples/                # sample plugin
 ```
 

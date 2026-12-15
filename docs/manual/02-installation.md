@@ -66,7 +66,7 @@ conda activate repeatviewer
 repeatviewer
 ```
 
-From the source folder, `python RepeatViewer.py` works too.
+From the source folder, `python -m repeatviewer` works too.
 
 `pip install -e .` also installs the RepeatViewer build of Flexidot, which makes
 the interactive HTML dotplots. The Flexidot on PyPI only writes images.
@@ -108,7 +108,7 @@ py -3 -m venv .venv
 install Python first. Start RepeatViewer with:
 
 ```powershell
-.\.venv\Scripts\python.exe RepeatViewer.py
+.\.venv\Scripts\python.exe -m repeatviewer
 ```
 
 > **Do not name the environment `repeatviewer`.** The project already has a

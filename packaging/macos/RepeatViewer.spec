@@ -80,7 +80,7 @@ icns = SPECDIR / "RepeatViewer.icns"
 icon_path = str(icns) if icns.is_file() else None
 
 a = Analysis(  # noqa: F821
-    [str(ROOT / "RepeatViewer.py")],
+    [str(ROOT / "packaging" / "launch_repeatviewer.py")],
     pathex=[str(ROOT)],
     binaries=binaries,
     datas=datas,

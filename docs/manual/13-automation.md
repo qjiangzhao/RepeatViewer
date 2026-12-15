@@ -87,6 +87,6 @@ repeatviewer [-i FOLDER] [-g GENOME.fa]
 | `-g`, `--genome` | Reference genome FASTA |
 | `--version` | Print the version and quit |
 
-From a source folder, `python RepeatViewer.py` works too. Folders, layout,
+From a source folder, `python -m repeatviewer` works too. Folders, layout,
 genome and settings are remembered between sessions, so the options are for
 scripted or repeated launches.

@@ -98,7 +98,7 @@ ico = SPECDIR / "RepeatViewer.ico"
 icon_path = str(ico) if ico.is_file() else None
 
 a = Analysis(  # noqa: F821
-    [str(ROOT / "RepeatViewer.py")],
+    [str(ROOT / "packaging" / "launch_repeatviewer.py")],
     pathex=[str(ROOT)],
     binaries=binaries,
     datas=datas,
