@@ -8,6 +8,20 @@ are on the [Releases](https://github.com/qjiangzhao/RepeatViewer/releases) page.
 
 ### New
 
+- **Sanger results in Preview.** ABI `.ab1` and SCF `.scf` chromatograms show the
+  four fluorescence traces with base calls, a Phred quality bar for every base
+  (below Q20 marked red) and the low-quality ends shaded (Mott trimming), with a
+  summary of length, quality and the good region. Phred `.phd.1` files show the
+  calls and quality; a facility's `.seq` / `.fas` open as FASTA and `.qual` as text.
+  Zoom with the slider, pinch or Shift+scroll; − / + change the peak height; view
+  the reverse complement, find bases, copy a selection, and save the read or its
+  good region as FASTA or FASTQ.
+- **Align a Sanger read to a reference.** Align → the reference genome, a Manage
+  Database genome or any FASTA: the read is found on either strand (reverse-primer
+  reads are flipped), the reference is drawn above the base calls with mismatches,
+  Ns and gaps highlighted, and ◀ ▶ step through the differences. Align Several
+  Reads of One Clone opens them together in the contig view, with consensus and
+  variants.
 - **Extract Sequences from GFF/GTF/BED/BLAST** (Sequence menu, or right-click an
   annotation or BLAST file). Cuts feature sequences out of the reference genome
   with strand-aware flanks and optional joining of exon / CDS / UTR pieces. Output

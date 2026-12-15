@@ -92,8 +92,9 @@ def _is_fasta_file(path: Path) -> bool:
 
     if is_fasta_name(path):
         return True
-    # .aln is FASTA from MAFFT/MUSCLE but Clustal from ClustalW: look inside.
-    return inner_suffix(path) == ".aln" and _starts_like_fasta(path)
+    # .aln is FASTA from MAFFT/MUSCLE but Clustal from ClustalW, and a Sanger
+    # facility's .seq is usually FASTA but can be bare bases: look inside.
+    return inner_suffix(path) in (".aln", ".seq") and _starts_like_fasta(path)
 
 
 def _starts_like_fasta(path: Path) -> bool:
@@ -162,6 +163,8 @@ def _is_sequence_map_fasta(path: Path) -> bool:
 
 _TEXT_PREVIEW_SUFFIXES = _FASTA_SUFFIXES | {
     ".aln",
+    ".seq",
+    ".qual",
     ".txt",
     ".text",
     ".tsv",
@@ -213,6 +216,8 @@ def _preview_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in (_CONTIG_PREVIEW_SUFFIX, _GEL_PREVIEW_SUFFIX):
         return "contig"
+    if _is_sanger_path(path):
+        return "sanger"
     if suffix in _DOTPLOT_PREVIEW_SUFFIXES:
         return "dotplot"
     if _is_tree_path(path):
@@ -310,6 +315,13 @@ _CONTIG_PREVIEW_SUFFIX = ".rvmap"
 _GEL_PREVIEW_SUFFIX = ".rvgel"
 
 
+def _is_sanger_path(path: Path) -> bool:
+    """Sanger results: ABI .ab1, SCF .scf and Phred .phd(.1) files."""
+    from repeatviewer.backends.sanger_trace import is_sanger_trace_path
+
+    return is_sanger_trace_path(path)
+
+
 def _is_light_browser_path(path: Path) -> bool:
     """SAM / BAM / CRAM / GFF / GTF / BED: the light genome browser (with a Text view)."""
     from repeatviewer.widgets.light_genome_browser import is_light_browser_file
@@ -325,6 +337,8 @@ def is_previewable_file(path: Path) -> bool:
     if suffix in _DOTPLOT_PREVIEW_SUFFIXES or _is_tree_path(resolved):
         return True
     if suffix in (_CONTIG_PREVIEW_SUFFIX, _GEL_PREVIEW_SUFFIX):
+        return True
+    if _is_sanger_path(resolved):
         return True
     if is_bismark_cov_file(resolved):
         return True
@@ -358,6 +372,8 @@ def preview_path_priority(path: Path) -> int:
     if suffix in _DOTPLOT_PREVIEW_SUFFIXES or _is_tree_path(path):
         return 2
     if suffix in (_CONTIG_PREVIEW_SUFFIX, _GEL_PREVIEW_SUFFIX):
+        return 2
+    if _is_sanger_path(path):
         return 2
     if _is_light_browser_path(path):
         return 5
@@ -1641,6 +1657,24 @@ class FilePreviewPage(QWidget):
         self._stack.setCurrentWidget(self._gel_panel)
         self._gel_panel.load(path)
 
+    def _show_sanger(self, path: Path) -> None:
+        """Draw a Sanger result (.ab1, .scf, .phd.1): traces, base calls and quality."""
+        from repeatviewer.widgets.sanger_view import SangerTracePanel
+
+        if getattr(self, "_sanger_panel", None) is None:
+            self._sanger_panel = SangerTracePanel(self)
+            self._sanger_panel.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            )
+            self._sanger_panel.openRequested.connect(self.openFileRequested.emit)
+            self._sanger_panel.fileWritten.connect(self.fileWritten.emit)
+            self._stack.addWidget(self._sanger_panel)
+        self._stack.setCurrentWidget(self._sanger_panel)
+        self._sanger_panel.load(path)
+
+    def sanger_panel(self):
+        return getattr(self, "_sanger_panel", None)
+
     def _show_sequence_list(self, path: Path) -> None:
         """Large FASTA: list its sequences (indexed once) instead of loading it."""
         from repeatviewer.widgets.sequence_list_page import SequenceListPage
@@ -1694,7 +1728,7 @@ class FilePreviewPage(QWidget):
         current = self._stack.currentWidget()
         return current is not None and current in (
             getattr(self, "_contig_panel", None), getattr(self, "_gel_panel", None),
-            getattr(self, "_light_browser", None))
+            getattr(self, "_light_browser", None), getattr(self, "_sanger_panel", None))
 
     def _ensure_dotplot_panel(self):
         """Create the dotplot panel on first use.
@@ -2634,6 +2668,9 @@ class FilePreviewPage(QWidget):
             return
         if suffix == _GEL_PREVIEW_SUFFIX:
             self._show_gel(path)
+            return
+        if _is_sanger_path(path):
+            self._show_sanger(path)
             return
         if suffix == ".pdf":
             status = self._pdf.load_file(path)
