@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Tag and code version must agree
         if: startsWith(github.ref, 'refs/tags/v')
@@ -56,9 +56,9 @@ jobs:
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -108,7 +108,7 @@ jobs:
             xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil \
             xcb-util-cursor
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Create build environment
         run: |
@@ -119,7 +119,7 @@ jobs:
       - name: Build
         run: bash packaging/linux/build_linux.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: RepeatViewer-linux-x86_64
           path: dist/RepeatViewer-*-linux-*.tar.gz
@@ -135,9 +135,9 @@ jobs:
       - name: Keep line endings as committed
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -158,7 +158,7 @@ jobs:
       - name: Build
         run: powershell -ExecutionPolicy Bypass -File packaging/windows/build_windows.ps1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: RepeatViewer-windows-x64
           path: dist/RepeatViewer-*-windows-x64.zip
@@ -179,9 +179,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -194,7 +194,7 @@ jobs:
       - name: Build
         run: bash packaging/macos/build_macos_dmg.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: RepeatViewer-macos-${{ matrix.arch }}
           path: dist/RepeatViewer-*-macos-*.dmg
@@ -209,7 +209,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Release notes from CHANGELOG.md
         run: |
@@ -222,12 +222,12 @@ jobs:
             echo "::warning::No section for $version in CHANGELOG.md; the release uses GitHub's generated notes only."
           fi
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: release/*
           draft: true
