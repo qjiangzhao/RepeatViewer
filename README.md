@@ -27,6 +27,8 @@ RepeatViewer is developed by Jiangzhao Qian and [Abdullah EI-nagish](https://git
 - Edit annotations visually and export GFF
 - Run a one-click (or custom) consensus curation workflow
 - Visualize TE sequences and genome-wide annotations (dot plots, abundance, divergence, density)
+- Extract sequences from GFF/GTF/BED annotations or BLAST hits
+- View Sanger chromatograms (`.ab1`, `.scf`) with base qualities, and check reads against a reference
 - Extend the app with plugins, command wrappers, and workflows
 
 ---
@@ -61,7 +63,9 @@ The links below are for **v1.3.0**; older versions are on the
 
 The packages are built for all three systems by
 [GitHub Actions](https://github.com/qjiangzhao/RepeatViewer/actions/workflows/build.yml)
-from the release tag. See [CHANGELOG.md](CHANGELOG.md) for what is new in each version.
+from the release tag. See [CHANGELOG.md](CHANGELOG.md) for what is new in each version
+(1.3.0 adds the Sanger chromatogram viewer, sequence extraction from GFF/GTF/BED/BLAST,
+file search and faster TE feature detection).
 
 ---
 
