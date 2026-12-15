@@ -72,6 +72,9 @@ are on the [Releases](https://github.com/qjiangzhao/RepeatViewer/releases) page.
 
 ### Documentation and packaging
 
+- RepeatViewer is now licensed under the GNU General Public License v3 or later
+  (`LICENSE`). The prebuilt packages include the licence and the Qt / PySide6
+  LGPL notices in a `licenses` folder.
 - README: prebuilt packages first; source installs now come from the GitHub
   repository (`git clone` or `pip install git+https://…`) instead of the release
   archives.

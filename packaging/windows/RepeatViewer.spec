@@ -24,12 +24,12 @@ sys.path.insert(0, str(SPECDIR))
 sys.path.insert(0, str(SPECDIR.parent))
 
 from packaging_utils import collect_conda_runtime_dlls, collect_datas  # noqa: E402
-from bundle_datas import app_version, collect_annotation_python_deps  # noqa: E402
+from bundle_datas import app_version, collect_annotation_python_deps, collect_license_datas  # noqa: E402
 
 block_cipher = None
 version = app_version()
 
-datas = collect_datas()
+datas = collect_datas() + collect_license_datas()
 binaries: list = collect_conda_runtime_dlls()
 hiddenimports: list[str] = [
     "flexidot",

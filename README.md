@@ -325,6 +325,20 @@ If you use RepeatViewer, please cite:
 
 ---
 
+## License
+
+RepeatViewer is free software: you can redistribute it and/or modify it under
+the terms of the [GNU General Public License](LICENSE) as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. It is distributed WITHOUT ANY WARRANTY; see the [LICENSE](LICENSE)
+for details.
+
+The prebuilt packages bundle Qt and PySide6 under the LGPL v3 and other
+third-party tools under their own licences; see
+[THIRD_PARTY_NOTICES](packaging/licenses/THIRD_PARTY_NOTICES.md).
+
+---
+
 ## Project structure
 
 ```

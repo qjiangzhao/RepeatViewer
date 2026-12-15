@@ -8,6 +8,13 @@ dynamic = ["version"]
 description = "RepeatViewer: PySide6 desktop app for TE curation, annotation, and visualization"
 readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+classifiers = [
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 authors = [
   { name = "Jiangzhao Qian" },
   { name = "Abdullah Yusuf" },

@@ -331,3 +331,12 @@ def collect_annotation_python_deps() -> tuple[
         unique_hidden.append(name)
 
     return datas, binaries, unique_hidden
+
+
+def collect_license_datas() -> list[tuple[str, str]]:
+    """RepeatViewer's GPLv3 LICENSE plus the Qt / PySide6 LGPL notices, for every bundle."""
+    datas: list[tuple[str, str]] = []
+    _add_file(datas, ROOT / "LICENSE", "licenses")
+    for path in sorted((ROOT / "packaging" / "licenses").glob("*")):
+        _add_file(datas, path, "licenses")
+    return datas
