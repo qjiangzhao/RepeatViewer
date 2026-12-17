@@ -428,6 +428,8 @@ class _ToolbarPopup(QWidget):
 
 from repeatviewer import __version__
 from repeatviewer.branding import APP_DISPLAY_NAME
+from repeatviewer.backends.sequence_features import AnnotationTooLargeError
+from repeatviewer.views.add_annotation_dialog import show_annotation_too_large
 from repeatviewer.backends.genome_prepare import ensure_genome_artifacts
 from repeatviewer.backends.blast_output_names import (
     is_online_blast_html_filename,
@@ -13004,6 +13006,9 @@ class MainWindow(
                 return
             try:
                 result = import_annotation_as_rv_gff3(fasta, annotation)
+            except AnnotationTooLargeError as exc:
+                show_annotation_too_large(self, str(exc))
+                return
             except Exception as exc:  # noqa: BLE001
                 QMessageBox.warning(self, "Add annotation", str(exc))
                 return
@@ -13044,6 +13049,7 @@ class MainWindow(
             return
         imported: list[str] = []
         errors: list[str] = []
+        too_large: list[str] = []
         result = None
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -13051,6 +13057,9 @@ class MainWindow(
                 annotation = Path(raw)
                 try:
                     result = import_annotation_as_rv_gff3(fasta, annotation)
+                except AnnotationTooLargeError as exc:
+                    too_large.append(str(exc))
+                    continue
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{annotation.name}: {exc}")
                     continue
@@ -13072,6 +13081,8 @@ class MainWindow(
                 override_file_link=True,
             )
             self._sync_status_file_link_from_preview()
+        if too_large:
+            show_annotation_too_large(self, "\n\n".join(too_large))
         if errors:
             QMessageBox.warning(
                 self,

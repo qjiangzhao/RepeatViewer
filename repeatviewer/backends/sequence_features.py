@@ -2245,6 +2245,72 @@ class AnnotationImportResult:
 
 ANNOTATION_IMPORT_SUFFIXES = (".gff", ".gff3", ".gtf", ".bed")
 
+# Adding an annotation parses every row and then draws every feature in the
+# Annotation view, all on the GUI thread (~30,000 features/s to import alone).
+# A whole-genome GFF (hundreds of thousands to millions of rows) froze the app,
+# so files above this many feature rows are refused with a pointer to EditBrowser.
+ANNOTATION_IMPORT_MAX_FEATURES = 100_000
+EDITBROWSER_URL = "https://github.com/qjiangzhao/EditBrowser"
+
+_NON_FEATURE_PREFIXES = (b"#", b"track", b"browser")
+
+
+class AnnotationTooLargeError(ValueError):
+    """Raised when an annotation has more feature rows than RepeatViewer imports."""
+
+    def __init__(self, path: Path, limit: int) -> None:
+        self.path = Path(path)
+        self.limit = int(limit)
+        super().__init__(large_annotation_message(self.path, self.limit))
+
+
+def count_annotation_feature_rows(path: Path, *, stop_after: int | None = None) -> int:
+    """Count feature rows in a GFF/GFF3/GTF/BED file without parsing them.
+
+    Comment, ``track`` / ``browser`` and blank lines are skipped, and counting
+    ends at a GFF3 ``##FASTA`` section. With ``stop_after``, reading stops as
+    soon as the count passes it, so a huge file is judged in milliseconds.
+    """
+    count = 0
+    with Path(path).open("rb") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(b"##FASTA"):
+                break
+            if line.startswith(_NON_FEATURE_PREFIXES):
+                continue
+            count += 1
+            if stop_after is not None and count > stop_after:
+                break
+    return count
+
+
+def annotation_too_large_for_import(
+    path: Path, *, limit: int = ANNOTATION_IMPORT_MAX_FEATURES
+) -> bool:
+    """True when ``path`` has more than ``limit`` feature rows."""
+    try:
+        return count_annotation_feature_rows(path, stop_after=limit) > limit
+    except OSError:
+        return False
+
+
+def large_annotation_message(
+    path: Path, limit: int = ANNOTATION_IMPORT_MAX_FEATURES
+) -> str:
+    """User-facing text for an annotation too large to add in RepeatViewer."""
+    return (
+        f"“{Path(path).name}” has more than {limit:,} features, which looks like a "
+        "whole-genome annotation. Adding it here would make RepeatViewer stop "
+        "responding, so it was not loaded.\n\n"
+        "Please open the genome and this annotation in EditBrowser instead "
+        f"({EDITBROWSER_URL}), which is built for whole-genome annotations. "
+        "To use it in RepeatViewer, add an "
+        "annotation for a smaller region or a few sequences."
+    )
+
 
 def is_importable_annotation_path(path: Path) -> bool:
     """True for a GFF/GFF3/GTF/BED file that :func:`import_annotation_as_rv_gff3` accepts."""
@@ -2275,10 +2341,14 @@ def import_annotation_as_rv_gff3(
     annotation_path: Path,
     *,
     merge_existing: bool = True,
+    max_features: int | None = ANNOTATION_IMPORT_MAX_FEATURES,
 ) -> AnnotationImportResult:
     """Import GFF/GFF3/GTF/BED into the JSON sidecar beside the FASTA.
 
     Does not write ``.RV.gff3``; use Export annotation for GFF/GTF/BED output.
+
+    Files with more than ``max_features`` feature rows raise
+    :class:`AnnotationTooLargeError` before anything is parsed (``None`` = no limit).
 
     Features are matched to FASTA records by sequence id (FASTA header token
     before the first space ↔ GFF column 1). Unmatched rows are skipped; if
@@ -2298,6 +2368,10 @@ def import_annotation_as_rv_gff3(
             f"Unsupported annotation type ({suffix or 'unknown'}). "
             "Use .gff, .gff3, .gtf, or .bed."
         )
+    if max_features is not None and annotation_too_large_for_import(
+        source, limit=max_features
+    ):
+        raise AnnotationTooLargeError(source, max_features)
 
     lengths = fasta_record_lengths(fasta)
     record_ids = list(lengths.keys())

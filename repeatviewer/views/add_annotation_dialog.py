@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -17,6 +18,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from repeatviewer.backends.sequence_features import (
+    EDITBROWSER_URL,
+    annotation_too_large_for_import,
+    large_annotation_message,
+)
 from repeatviewer.widgets.path_browse import PathBrowseRow
 
 _ANNOTATION_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -33,6 +39,21 @@ def annotation_type_for_path(path: Path) -> str | None:
         if suffix in suffixes:
             return label
     return None
+
+
+def show_annotation_too_large(parent: QWidget | None, text: str) -> None:
+    """Warn that an annotation is too large, with a clickable EditBrowser link."""
+    body = html.escape(text).replace("\n", "<br>")
+    link = html.escape(EDITBROWSER_URL)
+    body = body.replace(link, f'<a href="{link}">{link}</a>')
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle("Annotation too large")
+    box.setTextFormat(Qt.TextFormat.RichText)
+    box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+    box.setText(body)
+    box.setStandardButtons(QMessageBox.StandardButton.Ok)
+    box.exec()
 
 
 class AddAnnotationDialog(QDialog):
@@ -199,5 +220,9 @@ class AddAnnotationDialog(QDialog):
                     f"“{path.name}”.\n\nChoose a matching file or change Type.",
                 )
                 return
+        if annotation_too_large_for_import(path):
+            # Whole-genome annotations freeze the app; stop before loading.
+            show_annotation_too_large(self, large_annotation_message(path))
+            return
         self._result_path = path
         self.accept()
